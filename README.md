@@ -26,8 +26,9 @@ its offers. `hearth sell`, `stop` and `status` and
 the page read a market's spec first and refuse, saying so, any market whose
 policy is not exactly `chain/policy-v31.wasm` (`marketMismatch`), so this
 version never judges, unpins or writes on another. The mainnet market `Nexus/hearth`
-(`chain/market.json`) is the old one until it is launched again; this
-version of `hearth` does not sell on it.
+(`chain/market.json`) was relaunched on 2026-12-21 with the same policy,
+`chain/policy-v31.wasm`; `hearth` still sells on testnet unless `--market`
+says otherwise.
 
 ## Sell hosting in one command
 

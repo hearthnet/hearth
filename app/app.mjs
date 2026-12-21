@@ -33,12 +33,12 @@ const DOCS = "https://hearthnet.github.io/";
 const params = new URLSearchParams(location.search);
 // The markets this page knows, by path, and each one's genesis, so a node
 // serving another chain at that path is never read as the market. Testnet's
-// (client/market.mjs) is the default; mainnet's (chain/market.json) still
-// runs the earlier design until it is relaunched, and this page reads only
-// offers as client/records.mjs reads them. ?market= with ?genesis= reads another.
+// (client/market.mjs) is the default; mainnet's (chain/market.json) runs the
+// same v3.1 policy since its relaunch, and this page reads only offers as
+// client/records.mjs reads them. ?market= with ?genesis= reads another.
 const MARKETS = {
   [TESTNET_MARKET.path]: TESTNET_MARKET.genesis,
-  "Nexus/hearth": "bafyreiallx3geissybbne6zlbvpovmnl7uqtsvfkwvgr3o4ii66w3xommq",
+  "Nexus/hearth": "bafyreia5zkaivo2x3d3do5mbpbpupnwzccrfhawecudvpbywenuv2l5d4q",
 };
 const cfg = {
   // Any node hosting Nexus: it lists the market's nodes (findNode), and every other chain's (nodesFor).

@@ -134,10 +134,14 @@ test("the node gates: GET /config says which layer lists each chain (Lattice 4.0
   assert.equal(syncProgress({ height: "0" }).synced, false);
 });
 
-test("chain/spec.json names chain/policy.wasm by its own CID, the module the old market (chain/market.json) runs", () => {
+test("chain/spec.json names chain/policy.wasm by its own CID, the devnet market's module", () => {
   const spec = JSON.parse(readFileSync(new URL("../chain/spec.json", import.meta.url), "utf8"));
   const cid = moduleCID(sdk, readFileSync(new URL("../chain/policy.wasm", import.meta.url)).toString("base64"));
   assert.deepEqual(spec.wasmPolicies.map((p) => p.moduleCID), [cid]);
+});
+
+test("the mainnet market (chain/market.json) runs chain/policy-v31.wasm, by its own CID", () => {
+  const cid = moduleCID(sdk, readFileSync(new URL("../chain/policy-v31.wasm", import.meta.url)).toString("base64"));
   assert.equal(JSON.parse(readFileSync(new URL("../chain/market.json", import.meta.url), "utf8")).moduleCID, cid);
 });
 
