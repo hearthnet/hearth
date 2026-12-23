@@ -20,7 +20,7 @@ export const DEFAULT_MARKET = TESTNET_MARKET.path;
  */
 export const DEFAULT_TERMS = { price: "1000", period: "1d", throughput: "200000", storage: "1000000" };
 /** Why a host sells, as `hearth sell` says when it makes the seller's key. */
-export const WHY_SELL = "You earn Hearth coin (the market's coin): buyers' orders pay the seller's key, and the blocks it makes pay its sponsor's key "
+export const WHY_SELL = "You earn Hearth coin (the market's coin): buyers' leases pay the seller's key, and the blocks it makes pay its sponsor's key "
   + "(hearth sweep moves them to the seller's). Spend it on hosting from any seller on the market.";
 /**
  * What the seller's sponsor charges for storage unless `--storage-rate`
@@ -118,7 +118,7 @@ export function formatBytes(bytes, binary = false) {
   return `${i ? n.toFixed(1) : n} ${units[i]}`;
 }
 
-/** A whole number of coin or hashes per second, 0 up (`min`) to the largest exact one, as a BigInt. */
+/** A whole number of coin, bytes or chains, 0 up (`min`) to the largest exact one, as a BigInt. */
 function whole(text, flag, what, min = 0n) {
   if (!/^(0|[1-9][0-9]*)$/.test(text ?? "") || BigInt(text) < min || BigInt(text) > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`${flag} is ${what}, ${min} to ${Number.MAX_SAFE_INTEGER}, not ${text}`);
   return BigInt(text);
@@ -137,13 +137,13 @@ export function periodBlocks(text, targetBlockTime) {
 
 /**
  * The offer's terms from `hearth sell`'s flags, every one checked:
- * `{ price, period, throughput, storage, under, hashrate }`, `period` in
+ * `{ price, period, throughput, storage, under, maxChains }`, `period` in
  * market blocks when `targetBlockTime` (the market's, ms) is given (else
  * checked only), `under` the parent of `market` (the market's own parent,
  * which its node hosts) and each `--under`, sorted, each once,
- * `hashrate` undefined unless `--hashrate` gives it (the miner measures it).
+ * `maxChains` undefined unless `--max-chains` limits them.
  */
-export function offerTerms({ price = DEFAULT_TERMS.price, period = DEFAULT_TERMS.period, throughput = DEFAULT_TERMS.throughput, storage = DEFAULT_TERMS.storage, under = [], market = DEFAULT_MARKET, hashrate }, targetBlockTime = 60000) {
+export function offerTerms({ price = DEFAULT_TERMS.price, period = DEFAULT_TERMS.period, throughput = DEFAULT_TERMS.throughput, storage = DEFAULT_TERMS.storage, under = [], market = DEFAULT_MARKET, "max-chains": maxChains }, targetBlockTime = 60000) {
   for (const path of under) if (!isPath(path) || !(path === "Nexus" || path.startsWith("Nexus/"))) throw new Error(`--under is a chain's path, Nexus or under it (e.g. Nexus/testnet), not ${path}`);
   return {
     price: whole(price, "--price", "market coin a period for one chain", 1n),
@@ -151,7 +151,7 @@ export function offerTerms({ price = DEFAULT_TERMS.price, period = DEFAULT_TERMS
     throughput: whole(throughput, "--throughput", "the largest block rate a chain may have, bytes a second (maxBlockSize ÷ targetBlockTime)"),
     storage: whole(storage, "--storage", "the largest state growth a chain may have, bytes a block (maxStateGrowth)"),
     under: [...new Set([parentOf(market), ...under])].sort(),
-    hashrate: hashrate === undefined ? undefined : whole(hashrate, "--hashrate", "hashes per second", 1n),
+    maxChains: maxChains === undefined ? undefined : whole(maxChains, "--max-chains", "the most chains hosted at once"),
   };
 }
 
@@ -161,7 +161,6 @@ export function offerTerms({ price = DEFAULT_TERMS.price, period = DEFAULT_TERMS
  */
 export function checkSellFlags(a) {
   offerTerms(a);
-  if (a.id !== undefined && !/^[^/\s]+$/.test(a.id)) throw new Error(`--id is the offer's name, with no slash or space, not ${a.id}`);
   if (a.public && a["key-only"]) throw new Error("give --public or --key-only, not both");
   if (a["key-only"] && a["sponsor-url"]) throw new Error("--key-only makes nothing public: leave out --sponsor-url");
   if (a.public && a["sponsor-url"]) throw new Error("--public makes the URL itself: leave out --sponsor-url");

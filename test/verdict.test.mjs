@@ -6,8 +6,7 @@ import * as sdk from "../vendor/lattice-sdk.js";
 import { RENEW, renewValue, formatOffer, formatOrderValue, orderKey, overLimits, parseGenesis, parseOffer, parseOrderKey, parseOrderValue, sellsUnder } from "../client/records.mjs";
 import { holderOf, judge } from "../client/verdict.mjs";
 import { renewWrite } from "../client/tx.mjs";
-import { earnings, hostingList, judgeOwn } from "../host/status.mjs";
-import { launch, launchOwed, launchPins, launchPinsFile, unpin } from "../host/launch.mjs";
+import { launch, launchPins, launchPinsFile, unpin } from "../host/launch.mjs";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -122,7 +121,7 @@ test("judging never throws on what an order carries: a malformed spec, a renewal
   assert.equal(v.get(first.key).kind, "owed");
 });
 
-test("one genesis per path at an offer: the first owed order to land fixes it; another genesis there later is void; the seller hosts the first", async () => {
+test("one genesis per path at an offer: the first owed order to land fixes it; another genesis there later is void", async () => {
   const other = mint(PATH, { timestamp: 1_900_000_000_000 });
   const first = order({ landed: 10n });
   const rival = order({ n: 1, landed: 20n, value: other.value });
@@ -131,11 +130,6 @@ test("one genesis per path at an offer: the first owed order to land fixes it; a
   assert.match(v.get(rival.key).reason, /another genesis holds this path at this host/);
   assert.equal(v.get(more.key).kind, "owed");
   assert.equal(v.get(first.key).until, 10n + 200n, "the same genesis extends paid time");
-  // Two offers of one host, each with its own genesis for the path: it hosts the one that landed first, whatever the keys' order.
-  const early = order({ id: "o2", landed: 10n }), late = order({ id: "o1", landed: 30n, value: other.value });
-  assert.ok(late.key < early.key);
-  const own = await judgeOwn({ sdk, m: { height: 50n, orders: [late, early] }, self: HOST, market: MARKET });
-  assert.equal(own.owed.get(PATH).cid, GENESIS);
 });
 
 test("a host holds a path for one genesis across all its offers; a renewal at any of them pays for it", async () => {
@@ -157,28 +151,6 @@ test("the page renews only the genesis holding the path at that host: not one an
   assert.equal(holderOf({ orders: [first], verdicts: judged([first], { height: 150n }), host: HOST, path: PATH }), GENESIS, "lapsed, but nobody took over: it may renew");
 });
 
-test("a takeover is pushed once, the path staying hosted: fork choice decides which chain runs it", async () => {
-  const other = mint(PATH, { timestamp: 1_900_000_000_000 });
-  const a = order({ landed: 10n }), b = order({ n: 1, landed: 120n, value: other.value });
-  const judgeAt = (height, orders) => judgeOwn({ sdk, m: { height, orders }, self: HOST, market: MARKET, hosted: [PATH] });
-  const pushed = [];
-  const rpc = async (route, body) => {
-    if (route === "/child-blocks") { pushed.push(sdk.cidV1DagCbor(Buffer.from(body.block, "base64"))); return { body: { status: "tree" } }; }
-    return { body: { pins: [] } };
-  };
-  const launched = new Set();
-  for (const [height, orders] of [[50n, [a]], [60n, [a]], [150n, [a, b]], [160n, [a, b]]]) {
-    const own = await judgeAt(height, orders);
-    assert.deepEqual(hostingList({ owed: own.owed, unsure: own.unsure, hosted: [PATH] }), [PATH], `hosted at ${height}`);
-    await launchOwed({ rpc, owed: own.owed, launched });
-  }
-  assert.deepEqual(pushed, [GENESIS, other.cid], "each genesis once");
-});
-
-test("uncertainty never drops a chain: a hosted path with an order not judged yet stays listed", () => {
-  assert.deepEqual(hostingList({ owed: new Map(), unsure: ["Nexus/a/app", "Nexus/b/app"], hosted: ["Nexus/a/app"] }), ["Nexus/a/app"], "hosted and unsure stays; never hosted is not added");
-});
-
 test("owed must be runnable: proofs of this genesis at this path, its children index and spec in its volumes, a path under Nexus apart from the market", () => {
   const v = parseOrderValue(VALUE);
   assert.match(one(order({ n: 1, value: formatOrderValue({ ...v, proofs: ["AAAA"] }) })).reason, /proof/);
@@ -193,40 +165,15 @@ test("owed must be runnable: proofs of this genesis at this path, its children i
   assert.equal(one(order({ n: 5, path: `${MARKET}/app`, value: mint(`${MARKET}/app`).value })).kind, "owed", "a chain under the market");
 });
 
-test("volumes are exactly the genesis's own, its sizes at least 1; the seller unpins what a chain no longer owed pinned and no owed chain needs", async () => {
+test("volumes are exactly the genesis's own, its sizes at least 1", async () => {
   const v = parseOrderValue(VALUE);
   const stranger = parseOrderValue(mint(PATH, { timestamp: 1_700_000_000_000 }).value);
   const extra = formatOrderValue({ ...v, volumes: { ...v.volumes, [stranger.genesis]: stranger.volumes[stranger.genesis] } });
   assert.match(one(order({ n: 1, value: extra })).reason, /is not the genesis's own/);
   for (const name of ["maxBlockSize", "maxStateGrowth"]) assert.match(parseGenesis(sdk, parseOrderValue(respec(VALUE, { ...BASE_SPEC, [name]: 0 })), PATH).error, new RegExp(`${name} is zero`));
-  // One chain ran out at block 10 + 100; another is owed now.
-  const ended = order({ landed: 10n, paid: PRICE });
-  const now = order({ n: 1, path: "Nexus/testnet/now", landed: 200n, value: mint("Nexus/testnet/now", { timestamp: 1_900_000_000_000 }).value });
-  const own = await judgeOwn({ sdk, m: { height: 250n, orders: [ended, now] }, self: HOST, market: MARKET });
-  const pins = (o) => [...Object.keys(parseOrderValue(o.value).volumes), ...Object.keys(parseOrderValue(o.value).modules)];
-  assert.deepEqual(own.released.sort(), pins(ended).filter((c) => !pins(now).includes(c)).sort(), "what only the ended chain needs");
-  assert.ok(own.released.includes(GENESIS) && !own.released.includes(MODULE_CID), "the shared module stays");
-  const calls = [];
-  const rpc = async (route, body, method = "GET") => { calls.push(`${method} ${route}`); return { body: { pins: [GENESIS, "bafyreisomethingelse"] } }; };
-  const file = join(mkdtempSync(join(tmpdir(), "hearth-pins-")), "launch-pins.json");
-  launchPins(file).add([...own.released, "bafyreisomethingelse"]);
-  const pinned = launchPins(file);
-  assert.deepEqual(await unpin({ rpc, released: own.released, pinned }), [GENESIS]);
-  assert.deepEqual(calls, ["GET /pins", `DELETE /pins/${GENESIS}`], "only what the node still pins");
-  assert.equal(launchPins(file).has(GENESIS), false, "no longer recorded once unpinned");
 });
 
-test("the seller unpins only what its own launches pinned, and nothing in a pass where an order could not be judged", async () => {
-  const ended = order({ landed: 10n, paid: PRICE });
-  const now = order({ n: 1, path: "Nexus/testnet/now", landed: 200n, value: mint("Nexus/testnet/now", { timestamp: 1_900_000_000_000 }).value });
-  // An order whose judging throws (here a paid amount that is no BigInt): it may be owed.
-  const unjudged = { ...order({ n: 2, path: "Nexus/unread/app", landed: 200n, value: mint("Nexus/unread/app").value }), paid: 1 };
-  const judgeAt = (orders) => judgeOwn({ sdk, m: { height: 250n, orders }, self: HOST, market: MARKET });
-  assert.ok((await judgeAt([ended, now])).released.includes(GENESIS));
-  assert.match((await judgeAt([unjudged])).verdicts.get(unjudged.key).reason, /could not be judged/);
-  assert.ok((await judgeAt([ended, now, unjudged])).released.includes(GENESIS), "an order not judged for a path it never hosted holds nothing back");
-  const judgeHosting = (orders) => judgeOwn({ sdk, m: { height: 250n, orders }, self: HOST, market: MARKET, hosted: ["Nexus/unread/app"] });
-  assert.deepEqual((await judgeHosting([ended, now, unjudged])).released, [], "an order not judged for a path it hosts may be owed");
+test("the seller unpins only what its own launches pinned", async () => {
   const calls = [];
   const rpc = async (route, body, method = "GET") => { calls.push(`${method} ${route}`); return { body: { pins: [GENESIS] } }; };
   const file = join(mkdtempSync(join(tmpdir(), "hearth-pins-")), "launch-pins.json");
@@ -281,13 +228,12 @@ test("cost: an order's genesis is decoded once", () => {
   assert.equal(decoded, first, "not decoded again");
 });
 
-test("a renewal at an offer whose limits no longer take the genesis is void, and not counted in earnings", () => {
+test("a renewal at an offer whose limits no longer take the genesis is void", () => {
   const first = order();
   const renewal = order({ n: 1, payer: OTHER, landed: 20n, value: RENEW_G, terms: formatOffer({ ...OFFER, storage: 1n }) });
   const verdicts = judged([first, renewal]);
   assert.match(verdicts.get(renewal.key).reason, /above the offer's storage/);
   assert.equal(verdicts.get(first.key).until, 10n + 100n);
-  assert.equal(earnings({ self: HOST, mine: [first, renewal], verdicts }), PRICE);
 });
 
 test("a genesis holds its path at an offer only while it is paid: another genesis landing after its paid time ends holds it from then", () => {

@@ -7,6 +7,17 @@
 import { bytesBefore, decimal, isAddress, isPath, overLimits, parentOf, parseGenesis, parseOrderValue } from "./records.mjs";
 import { list, get, volumeLoader } from "./state.mjs";
 
+/** The CID of chain/policy-v4.wasm: the policy whose records these are. */
+export const LEASE_POLICY = "bafyreifhidiglxxwc5ve5c7fma4b7dx5245kba3uuz2yi7v64xkpvrwvye";
+
+/** Why this version must not work on the market `path` whose spec is `spec` (its policy not exactly LEASE_POLICY), or undefined. */
+export function leaseMismatch(spec, path) {
+  const cids = Array.isArray(spec?.wasmPolicies) ? spec.wasmPolicies.map((p) => p?.moduleCID) : [];
+  if (cids.length === 1 && cids[0] === LEASE_POLICY) return undefined;
+  return `${path} does not run the v4 market policy (${LEASE_POLICY}; it runs ${cids.join(", ") || "none"}): this version of Hearth sells leases, which only a v4 market records, so it does nothing on it. `
+    + "Give --market a v4 market, or use the Hearth release made for this one.";
+}
+
 export const offerKey = (host) => `offer/${host}`;
 export const leaseKey = (host, path) => `lease/${host}/${path}`;
 export const genesisKey = (host, cid) => `genesis/${host}/${cid}`;

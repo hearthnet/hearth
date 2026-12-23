@@ -15,7 +15,8 @@ import { reader } from "../client/market.mjs";
 import { recordsBody, submit } from "../client/tx.mjs";
 import { formatTerms, genesisKey, leaseMarket, offerKey, renewLease, startLease } from "../client/leases.mjs";
 import { authedFetch, operatorRPC, ordered } from "../host/hearth.mjs";
-import { leasePass } from "../host/leases.mjs";
+import { launchPins } from "../host/launch.mjs";
+import { genesisFiles, hostState, leasePass } from "../host/leases.mjs";
 import { buildTransferBody } from "./devnet-tx.mjs";
 
 const LATTICE = process.env.LATTICE, MARKET = "Nexus/testnet/hosts", PARENT = "Nexus/testnet";
@@ -116,17 +117,17 @@ try {
   say(`race: ${name.get(winner)} holds ${APP} to ${lease.until}; ${name.get(loser)} paid nothing (${sent.map((s) => (s.status === "fulfilled" ? "pooled" : s.reason.message.slice(0, 60))).join(" / ")})`);
 
   // ---- the host runs it ----
-  const kept = new Map(), launched = new Map(), seen = new Map(); let shown;
+  const state = hostState({ height: (await A.market()).height, files: genesisFiles(join(A.root, "genesis")), pinned: launchPins(join(A.root, "pins.json")) }); let shown;
   const list = async (paths) => {
     const want = ordered([MARKET, PARENT, ...paths]); if (shown === want.join()) return;
     let condition; try { condition = { "If-Match": (await A.rpc("/config/fragments/hostmarket")).etag }; } catch (e) { if (e.status !== 404) throw e; condition = { "If-None-Match": "*" }; }
     await A.rpc("/config/fragments/hostmarket", { hostedChains: want }, "PUT", condition); shown = want.join();
   };
-  const dropped = new Set(), running = async (path) => { try { return (await A.r.api("/api/block/0", path)).hash; } catch (e) { if (e.status === 404) return undefined; throw e; } };
+  const running = async (path) => { try { return (await A.r.api("/api/block/0", path)).hash; } catch (e) { if (e.status === 404) return undefined; throw e; } };
   hosting = (async () => {
     while (!stopped) {
       try {
-        const actions = await leasePass({ sdk, m: await A.market(), self: host.address, rpc: A.rpc, list, running, kept, launched, dropped, seen, log: (...a) => say("  host:", ...a) });
+        const actions = await leasePass({ sdk, m: await A.market(), self: host.address, rpc: A.rpc, list, running, state, log: (...a) => say("  host:", ...a) });
         if (actions.length) await send(A, host, { actions, payments: [] }).then(() => say("  host: clears", actions.map((a) => a.key.split("/")[0]).join(", ")), () => {});
       } catch (e) { say("  host pass:", e.message.slice(0, 160)); }
       await sleep(1500);
