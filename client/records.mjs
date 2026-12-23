@@ -81,7 +81,7 @@ export const OFFER_FIELDS = ["hashrate", "price", "period", "throughput", "stora
 const U64_MAX = (1n << 64n) - 1n;
 const utf8 = new TextEncoder();
 /** `a` before `b` by their UTF-8 bytes, as the policy orders `under` lines. */
-function bytesBefore(a, b) {
+export function bytesBefore(a, b) {
   const x = utf8.encode(a), y = utf8.encode(b);
   for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] < y[i];
   return x.length < y.length;
