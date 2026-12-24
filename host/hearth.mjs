@@ -439,7 +439,7 @@ RestartSec=30
 WantedBy=default.target
 ` },
       ],
-      load: `loginctl enable-linger $USER && systemctl --user daemon-reload && systemctl --user enable --now ${nodeCommand ? "hearth-node.service " : ""}hearth.service`,
+      load: `loginctl enable-linger $USER && systemctl --user daemon-reload && systemctl --user enable ${nodeCommand ? "--now hearth-node.service && systemctl --user enable " : ""}hearth.service && systemctl --user restart hearth.service`,
       note: "enable-linger keeps your user's services running without a login, and starts them at boot. "
         + "If your node already runs under another service, enable only hearth.service and drop its Wants= line: two nodes cannot share a root.",
     };
@@ -471,7 +471,8 @@ ${argv.map((a) => `    <string>${xml(a)}</string>`).join("\n")}
     return {
       units,
       load: units.map((u) => `launchctl bootstrap gui/$(id -u) ${u.file}`).join(" && "),
-      note: "launchd has no ordering between agents: the seller waits for the node itself. Launch agents run while you are logged in. "
+      note: "If they are loaded already, unload each first: launchctl bootout gui/$(id -u)/<label>. "
+        + "launchd has no ordering between agents: the seller waits for the node itself. Launch agents run while you are logged in. "
         + "To run them from boot instead, copy them to /Library/LaunchDaemons, add <key>UserName</key><string>$USER</string> to each, "
         + "and load each with: sudo launchctl bootstrap system /Library/LaunchDaemons/<label>.plist. "
         + "If your node already runs under another service, load only net.hearth.seller: two nodes cannot share a root.",

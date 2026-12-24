@@ -113,7 +113,7 @@ test("--install writes units for the node and the seller, the seller after the n
   assert.match(seller, /^RestartPreventExitStatus=78$/m, "nor after 78: a market it refuses");
   for (const unit of [node, seller]) assert.doesNotMatch(unit, /network-online/, "a user manager has no network-online.target");
   for (const unit of [node, seller]) assert.match(unit, /^WantedBy=default.target$/m);
-  assert.equal(linux.load, "loginctl enable-linger $USER && systemctl --user daemon-reload && systemctl --user enable --now hearth-node.service hearth.service");
+  assert.equal(linux.load, "loginctl enable-linger $USER && systemctl --user daemon-reload && systemctl --user enable --now hearth-node.service && systemctl --user enable hearth.service && systemctl --user restart hearth.service");
   assert.match(linux.note, /without a login/);
   const mac = serviceUnits({ platform: "darwin", home: "/home/h", command, nodeCommand, path: "/usr/bin:/bin" });
   assert.deepEqual(mac.units.map((u) => u.file), ["/home/h/Library/LaunchAgents/net.hearth.node.plist", "/home/h/Library/LaunchAgents/net.hearth.seller.plist"]);
@@ -353,7 +353,7 @@ test("`hearth sell --install` writes the node's and the seller's units for this 
   const accepted = readFileSync(new URL("../bin/hearth.mjs", import.meta.url), "utf8");
   for (const f of new Set(flags)) if (!["user", "now", "no-block"].includes(f)) assert.ok(accepted.includes(`"${f}"`) || accepted.includes(` ${f}: {`), `the service passes --${f}, which hearth sell must take`);
   assert.ok(existsSync(join(node.root, "hearth/reopen")) && !existsSync(join(node.root, "hearth/closing")), "but installing puts the offer on sale: the service's next start sells");
-  assert.match(out, process.platform === "darwin" ? /launchctl bootstrap gui\/\$\(id -u\) .*net\.hearth\.node\.plist && launchctl bootstrap/ : /systemctl --user enable --now hearth-node.service hearth.service/);
+  assert.match(out, process.platform === "darwin" ? /launchctl bootstrap gui\/\$\(id -u\) .*net\.hearth\.node\.plist && launchctl bootstrap/ : /systemctl --user enable --now hearth-node.service && systemctl --user enable hearth.service/);
 });
 
 test("a `lattice` that prints no JSON fails the pass, which is logged, not the process", async () => {

@@ -151,7 +151,9 @@ async function nodeRoot({ create = false, install = false } = {}) {
       let set = false;
       try { set = execFileSync(a.lattice, ["config", "get", "publicRead", "--root", root], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== ""; } catch {}
       if (!set) { mkdirSync(dirname(mark), { recursive: true }); writeFileSync(mark, "opened by hearth sell for its tunnel\n"); }
-      execFileSync(a.lattice, ["config", "set", ...(set ? [] : [`publicRead=${await freePort(PUBLIC_READ_PORT)}`]), "publicSubmit=true", "--root", root], { stdio: "ignore" });
+      // A port of Hearth's choosing is chosen again at each start of the node: another program, or another node, may hold it by now.
+      const choose = existsSync(mark) && !(await nodeAnswers(root));
+      execFileSync(a.lattice, ["config", "set", ...(choose ? [`publicRead=${await freePort(PUBLIC_READ_PORT)}`] : []), "publicSubmit=true", "--root", root], { stdio: "ignore" });
     } else {
       await unannounce({ lattice: a.lattice, root });
       if (a["key-only"] || existsSync(mark)) {
@@ -160,7 +162,7 @@ async function nodeRoot({ create = false, install = false } = {}) {
       }
     }
     // A node takes its public address when it starts: one this command is about to start is given it first.
-    if (a.public && !install && !(await nodeAnswers(root))) await openPublic(root, { runs: false });
+    if (a.public && !install && !(await nodeAnswers(root))) await openPublic(root);
   }
   if (install) return initManagedNode({ home, lattice: a.lattice });
   // The seller keeps its node up; another verb runs it for as long as it takes.
@@ -169,16 +171,19 @@ async function nodeRoot({ create = false, install = false } = {}) {
 }
 
 /** The tunnel to this node's public read port and its sponsor, once `openPublic` has opened it. */
-let tunnel;
-/** Opens the tunnel and has the node announce its address; the node `runs` already, or is started after this. */
-async function openPublic(root, { runs }) {
+let tunnel, tunnelGone = fail;
+/** Opens the tunnel and has the node announce its address: a node not running yet is started after this. */
+async function openPublic(root) {
   const proxy = await startProxy({ nodePort: publicReadPort(root), sponsorPort: Number(a["sponsor-port"] ?? 8650) });
   const { cloudflared } = await installTools({ home: homedir(), pinned: TUNNEL });
   watchExit();   // a signal while it waits ends the tunnel too
   tunnel = await openTunnel({ bin: cloudflared, port: proxy.port, log: (line) => console.log(line) });
   a["sponsor-url"] = `${tunnel.url}/sponsor`;
   console.log(`public at ${tunnel.url}: the node's public read port, and its sponsor at /sponsor (a Cloudflare quick tunnel to this machine: a new URL each start)`);
-  const own = root === managedRoot(homedir());
+  // Buyers reach the chains only through it: without it, end, failed (a service starts it all again). Once there is a seller, it is stopped first.
+  tunnel.child.on("exit", (code) => { tunnelGone(`the tunnel stopped (cloudflared exited ${code})`); });
+  // The tunnel may have taken minutes: another hearth command may have started the node meanwhile.
+  const own = root === managedRoot(homedir()), runs = !own || await nodeAnswers(root);
   if (runs && own && boundToNode({ platform: process.platform, home: homedir() })) {
     console.log("pages can't find what this node hosts yet: its services were written by an older Hearth. Run hearth sell --install again, then load them as it says");
     return;
@@ -505,7 +510,7 @@ try {
     const readPort = publicReadPort(root);
     const served = await fetch(`http://127.0.0.1:${readPort}/api/chain/info?chainPath=Nexus`, { signal: AbortSignal.timeout(5_000) }).then((r) => r.json()).catch(() => undefined);
     if (served?.chain?.[0] !== "Nexus") fail(`the node at ${root} does not answer on its public read port ${readPort}: another program may hold that port, or the node was not restarted since the port was set`);
-    if (!tunnel) await openPublic(root, { runs: true });
+    if (!tunnel) await openPublic(root);
   }
 
   const t = { ...DEFAULT_TERMS, ...Object.fromEntries(["price", "period", "throughput", "storage"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])) };
@@ -557,10 +562,9 @@ try {
   const child = spawn(process.execPath, [join(HERE, "../host/sell-hosting.mjs"), ...sellArgs, ...(a.public ? ["--sponsor-loopback"] : []), "--lattice", a.lattice], { stdio: "inherit" });
   let stopping = false;
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { stopping = true; child.kill(signal); });
-  // Buyers reach the chains only through the tunnel: without it, stop, failed (a service starts it all again).
-  let tunnelGone = false;
-  child.on("exit", (code, signal) => process.exit(tunnelGone ? 1 : code ?? (signal ? 1 : 0)));
-  tunnel?.child.on("exit", (code) => { if (stopping) return; tunnelGone = true; console.error(`hearth: the tunnel stopped (cloudflared exited ${code}): stopping the seller`); child.kill("SIGTERM"); });
+  let gone = false;
+  child.on("exit", (code, signal) => process.exit(gone ? 1 : code ?? (signal ? 1 : 0)));
+  tunnelGone = (why) => { if (stopping) return; gone = true; console.error(`hearth: ${why}: stopping the seller`); child.kill("SIGTERM"); };
 } catch (e) {
   fail(e.message);
 }
