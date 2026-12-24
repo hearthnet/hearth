@@ -3,8 +3,9 @@
 // sponsor behind one origin, and a Cloudflare quick tunnel (no account)
 // gives that origin an https URL.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createServer, request } from "node:http";
+import { promisify } from "node:util";
 
 // Hop-by-hop headers (RFC 9110 §7.6.1): about one connection, never forwarded.
 const HOP = new Set(["connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"]);
@@ -90,4 +91,44 @@ export async function openTunnel({ bin, port, log = () => {}, delaysMs = [15_000
       await new Promise((r) => setTimeout(r, delaysMs[i]));
     }
   }
+}
+
+const command = (lattice, root) => async (...args) => (await promisify(execFile)(lattice, [...args, "--root", root], { encoding: "utf8" })).stdout;
+/** A quick tunnel's address is Hearth's to replace or take back; any other is the operator's. */
+const quick = (url) => /^https:\/\/[a-z0-9-]+\.trycloudflare\.com\/?$/.test(url);
+const announcedNow = async (run) => { try { return JSON.parse(await run("config", "get", "publicReadURL")) || undefined; } catch { return undefined; } };
+
+/**
+ * Has the node at `root` announce `url` as where its chains are read
+ * (`publicReadURL`): a page finds a chain's hosts by it, so without it
+ * nobody's browser finds what this host serves. A URL the operator set stays.
+ * A node takes it when it starts, so one that `runs` already is restarted (a
+ * few seconds; whatever keeps it up must start it again after exit 75), or,
+ * with `mayRestart` false, left alone and the operator told how. Resolves to
+ * the URL announced, or undefined. `run(...args)` is the `lattice` command:
+ * never a blocking one, since this process may be what starts the node again.
+ */
+export async function announce({ lattice, root, url, runs, mayRestart = true, log = () => {}, answers = async () => true, run = command(lattice, root), everyMs = 500, timeoutMs = 60_000 }) {
+  const now = await announcedNow(run);
+  if (now !== undefined && !quick(now)) { log(`the node announces ${now}, as you set it, not the tunnel`); return now; }
+  if (now === url) return url;
+  if (runs && !mayRestart) {
+    log(`pages can't find what this node hosts until it announces that address: run\n  ${lattice} config set publicReadURL=${url} --root ${root}\nthen restart the node. Do so each time the address changes, or give the node an address of its own that stays.`);
+    return undefined;
+  }
+  await run("config", "set", `publicReadURL=${url}`);
+  if (runs) {
+    await run("restart");
+    for (const end = Date.now() + timeoutMs; !(await answers());) {
+      if (Date.now() > end) throw new Error("the node did not come back after it was given its public URL: see its log");
+      await new Promise((r) => setTimeout(r, everyMs));
+    }
+  }
+  log(`the node announces ${url}, so pages find the chains it hosts`);
+  return url;
+}
+
+/** Takes back a quick tunnel's address: the tunnel it named is gone. The node drops it when it next starts. */
+export async function unannounce({ lattice, root, run = command(lattice, root) }) {
+  if (quick(await announcedNow(run) ?? "")) await run("config", "unset", "publicReadURL");
 }

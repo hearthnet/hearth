@@ -383,6 +383,12 @@ const systemdWord = (s) => {
   return /^[A-Za-z0-9_@%$+=:,./-]+$/.test(w) ? w : `"${w.replace(/(["\\])/g, "\\$1")}"`;
 };
 
+/** Whether the systemd units installed here restart the seller with its node, as those before 4.0.1 do. */
+export function boundToNode({ platform, home }) {
+  if (platform !== "linux") return false;
+  try { return /^Requires=hearth-node\.service$/m.test(readFileSync(join(home, ".config/systemd/user/hearth.service"), "utf8")); } catch { return false; }
+}
+
 /**
  * Units that keep the node (`nodeCommand`, `lattice up --root <root>`) and
  * the seller (`command`) running, the seller after the node, for `platform`
@@ -395,7 +401,9 @@ const systemdWord = (s) => {
  * invalid configuration). The seller is restarted on a failure, not when it
  * exits 0 (after `hearth stop`, once nothing paid is left) nor 78 (a market
  * it refuses). launchd cannot exempt one exit status, so its agents run both
- * under `/bin/sh`, which exits 0 for 78.
+ * under `/bin/sh`, which exits 0 for 78. The seller only wants the node: were
+ * it bound to it (`Requires=`), each restart of the node, which the seller
+ * itself asks for to announce a new tunnel, would restart the seller too.
  */
 export function serviceUnits({ platform, home, command, nodeCommand, path }) {
   if (platform === "linux") {
@@ -418,7 +426,7 @@ WantedBy=default.target
         { file: join(dir, "hearth.service"), content: `[Unit]
 Description=Hearth seller: sells hosting from this node${nodeCommand ? `
 After=hearth-node.service
-Requires=hearth-node.service` : ""}
+Wants=hearth-node.service` : ""}
 
 [Service]
 ExecStart=${command.map(systemdWord).join(" ")}
@@ -431,9 +439,9 @@ RestartSec=30
 WantedBy=default.target
 ` },
       ],
-      load: `loginctl enable-linger $USER && systemctl --user daemon-reload && systemctl --user enable --now ${nodeCommand ? "hearth-node.service " : ""}hearth.service`,
+      load: `loginctl enable-linger $USER && systemctl --user daemon-reload && systemctl --user enable ${nodeCommand ? "--now hearth-node.service && systemctl --user enable " : ""}hearth.service && systemctl --user restart hearth.service`,
       note: "enable-linger keeps your user's services running without a login, and starts them at boot. "
-        + "If your node already runs under another service, enable only hearth.service and drop its Requires= line: two nodes cannot share a root.",
+        + "If your node already runs under another service, enable only hearth.service and drop its Wants= line: two nodes cannot share a root.",
     };
   }
   if (platform === "darwin") {
@@ -463,7 +471,8 @@ ${argv.map((a) => `    <string>${xml(a)}</string>`).join("\n")}
     return {
       units,
       load: units.map((u) => `launchctl bootstrap gui/$(id -u) ${u.file}`).join(" && "),
-      note: "launchd has no ordering between agents: the seller waits for the node itself. Launch agents run while you are logged in. "
+      note: "If they are loaded already, unload each first: launchctl bootout gui/$(id -u)/<label>. "
+        + "launchd has no ordering between agents: the seller waits for the node itself. Launch agents run while you are logged in. "
         + "To run them from boot instead, copy them to /Library/LaunchDaemons, add <key>UserName</key><string>$USER</string> to each, "
         + "and load each with: sudo launchctl bootstrap system /Library/LaunchDaemons/<label>.plist. "
         + "If your node already runs under another service, load only net.hearth.seller: two nodes cannot share a root.",
@@ -473,14 +482,16 @@ ${argv.map((a) => `    <string>${xml(a)}</string>`).join("\n")}
 }
 
 /** The installed seller service in `home`, if there is one, and the command that stops it for good. */
-export function installedSeller({ platform, home }) {
+export function installedSeller({ platform, home, root, key }) {
+  // Another node's seller may be the one installed: only the one that runs on this `root` (with a remote node, with this `key`).
+  const own = (file, word) => { try { const at = readFileSync(file, "utf8"); return (root ? at.includes(word("--root", root)) : at.includes(word("--key", key))); } catch { return false; } };
   if (platform === "linux") {
     const file = join(home, ".config/systemd/user/hearth.service");
-    return existsSync(file) ? { file, stop: ["systemctl", "--user", "disable", "--now", "hearth.service"] } : undefined;
+    return own(file, (flag, value) => ` ${flag} ${systemdWord(value)} `) ? { file, stop: ["systemctl", "--user", "disable", "--now", "hearth.service"] } : undefined;
   }
   if (platform === "darwin") {
     const file = join(home, "Library/LaunchAgents/net.hearth.seller.plist");
-    return existsSync(file) ? { file, stop: ["launchctl", "bootout", `gui/${process.getuid()}/net.hearth.seller`] } : undefined;
+    return own(file, (flag, value) => `<string>${flag}</string>\n    <string>${xml(value)}</string>`) ? { file, stop: ["launchctl", "bootout", `gui/${process.getuid()}/net.hearth.seller`] } : undefined;
   }
   return undefined;
 }

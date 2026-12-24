@@ -56,7 +56,9 @@ const send = async (who, path, build) => submit(sdk, node, build((await r.accoun
 const write = (who, { actions, payments = [] }) => send(who, MARKET, (nonce) => recordsBody({ signer: who.address, nonce, chainPath: MARKET.split("/"), actions, payments, fee: 1n }));
 
 let stopped = false, hosting, browser;
+let pasted;
 const web = createServer((req, res) => {
+  if (req.url === "/pasted") { res.setHeader("Content-Type", "text/html"); return res.end(pasted); }
   const path = normalize(new URL(req.url, "http://x").pathname), file = join(ROOT, path === "/" ? "index.html" : path);
   try { const body = readFileSync(file); res.setHeader("Content-Type", { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml" }[extname(file)] ?? "application/octet-stream"); res.end(body); } catch { res.statusCode = 404; res.end(); }
 });
@@ -138,6 +140,17 @@ try {
   say(`the app's page: ${(await text("[data-state]"))}, got ${await text("[data-got]")}`);
   await page.click("#tryWrite"); await until("the test write", async () => /read back: Test write from Hearth/.test(await text("#tryNote")), 120);
   say("Test write:", await text("#tryNote"));
+
+  // The code it gives, as a page of the buyer's own: with their key, as it says, and the SDK it names served from here (its tag may not be pushed yet).
+  const copied = await text("#snippet"), theirs = await browser.newPage();
+  assert.ok(copied.includes("\n    node,\n"), copied);
+  await theirs.route("https://cdn.jsdelivr.net/**", (route) => route.fulfill({ path: join(ROOT, "vendor/lattice-browser.js"), contentType: "text/javascript", headers: { "Access-Control-Allow-Origin": "*" } }));
+  const wrong = []; theirs.on("pageerror", (e) => wrong.push(e.message));
+  // Served, not routed: Chromium keeps a routed page from a node on loopback.
+  pasted = copied.replace("\n    node,\n", `\n    node,\n    key: ${JSON.stringify(sdk.bytesToHex(buyer.privateKey))},\n`);
+  await theirs.goto(`http://127.0.0.1:${PAGE}/pasted`);
+  await until("the copied code to write and read back", async () => { if (wrong.length) throw new Error(wrong.join()); return (await theirs.locator("body").innerText()) === "Hello from my page"; }, 120);
+  await theirs.close(); say("The code it gives, pasted into a page, writes and reads back");
 
   const lease = async () => (await market()).leases.find((l) => l.path === `${PARENT}/shop`), was = await lease();
   await page.fill("#more", "1"); await page.click("#renew");

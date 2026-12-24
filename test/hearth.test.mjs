@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import * as sdk from "../vendor/lattice-sdk.js";
 import { keyFileJSON } from "../client/tx.mjs";
-import { DEFAULT_MARKET, DEFAULT_TERMS, ensureKey, fundingMessage, fundingStep, offerTerms, parseSize, periodBlocks, serviceUnits } from "../host/hearth.mjs";
+import { DEFAULT_MARKET, DEFAULT_TERMS, ensureKey, fundingMessage, fundingStep, installedSeller, offerTerms, parseSize, periodBlocks, serviceUnits } from "../host/hearth.mjs";
 import { report } from "../host/status.mjs";
 import { parseOrderValue } from "../client/records.mjs";
 import { PINNED } from "../host/runtime.mjs";
@@ -96,6 +96,19 @@ test("funding waits until the key holds the market coin its writes cost", () => 
   assert.equal(fundingMessage({ address: HOST, need: need(3n), interval: "30" }), undefined, "covered: it writes");
 });
 
+test("the installed seller is this node's only when its service runs on this node", () => {
+  for (const platform of ["linux", "darwin"]) for (const root of ["/srv/node", "/srv/my & node"]) {
+    const home = mkdtempSync(join(tmpdir(), "hearth-installed-")), key = "/k/seller.json";
+    assert.equal(installedSeller({ platform, home, root, key }), undefined, "none installed");
+    const command = ["/usr/bin/node", "/opt/hearth.mjs", "sell", "--root", root, "--market", "Nexus/hearth", "--key", key, "--interval", "30"];
+    for (const unit of serviceUnits({ platform, home, command, nodeCommand: ["lattice", "up", "--root", root], path: "/bin" }).units) { mkdirSync(dirname(unit.file), { recursive: true }); writeFileSync(unit.file, unit.content); }
+    assert.match(installedSeller({ platform, home, root, key }).stop.join(" "), /bootout .*net\.hearth\.seller|disable --now hearth\.service/);
+    assert.equal(installedSeller({ platform, home, root: "/srv/other", key: "/srv/other/hearth/seller.json" }), undefined, `${platform}: another node's seller is left alone`);
+    assert.equal(installedSeller({ platform, home, root: root.slice(0, -1), key }), undefined);
+    assert.ok(installedSeller({ platform, home, key })); assert.equal(installedSeller({ platform, home, key: "/k/other.json" }), undefined);
+  }
+});
+
 test("--install writes units for the node and the seller, the seller after the node, and only says how to load them", () => {
   const command = ["/usr/bin/node", "/opt/hearth/bin/hearth.mjs", "sell", "--root", "/srv/my node", "--offer", "/srv/o.json", "--key", "/k/100%$HOME"];
   const nodeCommand = ["/usr/local/bin/lattice", "up", "--root", "/srv/my node"];
@@ -107,12 +120,13 @@ test("--install writes units for the node and the seller, the seller after the n
   assert.match(node, /^RestartPreventExitStatus=78$/m);
   assert.match(seller, /^ExecStart=\/usr\/bin\/node \/opt\/hearth\/bin\/hearth.mjs sell --root "\/srv\/my node" --offer \/srv\/o.json --key \/k\/100%%\$\$HOME$/m);
   assert.match(seller, /^After=hearth-node.service$/m);
-  assert.match(seller, /^Requires=hearth-node.service$/m);
+  assert.match(seller, /^Wants=hearth-node.service$/m);
+  assert.doesNotMatch(seller, /^(Requires|BindsTo|PartOf)=/m, "a node restart must not restart the seller");
   assert.match(seller, /^Restart=on-failure$/m, "not after it exits 0: `hearth stop`, once nothing paid is left");
   assert.match(seller, /^RestartPreventExitStatus=78$/m, "nor after 78: a market it refuses");
   for (const unit of [node, seller]) assert.doesNotMatch(unit, /network-online/, "a user manager has no network-online.target");
   for (const unit of [node, seller]) assert.match(unit, /^WantedBy=default.target$/m);
-  assert.equal(linux.load, "loginctl enable-linger $USER && systemctl --user daemon-reload && systemctl --user enable --now hearth-node.service hearth.service");
+  assert.equal(linux.load, "loginctl enable-linger $USER && systemctl --user daemon-reload && systemctl --user enable --now hearth-node.service && systemctl --user enable hearth.service && systemctl --user restart hearth.service");
   assert.match(linux.note, /without a login/);
   const mac = serviceUnits({ platform: "darwin", home: "/home/h", command, nodeCommand, path: "/usr/bin:/bin" });
   assert.deepEqual(mac.units.map((u) => u.file), ["/home/h/Library/LaunchAgents/net.hearth.node.plist", "/home/h/Library/LaunchAgents/net.hearth.seller.plist"]);
@@ -134,7 +148,7 @@ test("--install writes units for the node and the seller, the seller after the n
   assert.match(mac.note, /logged in.*LaunchDaemons/);
   const remote = serviceUnits({ platform: "linux", home: "/home/h", command, path: "/usr/bin:/bin" });
   assert.deepEqual(remote.units.map((u) => u.file), ["/home/h/.config/systemd/user/hearth.service"], "with --node: no node to run here");
-  assert.doesNotMatch(remote.units[0].content, /Requires=/);
+  assert.doesNotMatch(remote.units[0].content, /Wants=/);
   assert.throws(() => serviceUnits({ platform: "win32", home: "C:", command, nodeCommand, path: "" }), /systemd/);
 });
 
@@ -352,7 +366,7 @@ test("`hearth sell --install` writes the node's and the seller's units for this 
   const accepted = readFileSync(new URL("../bin/hearth.mjs", import.meta.url), "utf8");
   for (const f of new Set(flags)) if (!["user", "now", "no-block"].includes(f)) assert.ok(accepted.includes(`"${f}"`) || accepted.includes(` ${f}: {`), `the service passes --${f}, which hearth sell must take`);
   assert.ok(existsSync(join(node.root, "hearth/reopen")) && !existsSync(join(node.root, "hearth/closing")), "but installing puts the offer on sale: the service's next start sells");
-  assert.match(out, process.platform === "darwin" ? /launchctl bootstrap gui\/\$\(id -u\) .*net\.hearth\.node\.plist && launchctl bootstrap/ : /systemctl --user enable --now hearth-node.service hearth.service/);
+  assert.match(out, process.platform === "darwin" ? /launchctl bootstrap gui\/\$\(id -u\) .*net\.hearth\.node\.plist && launchctl bootstrap/ : /systemctl --user enable --now hearth-node.service && systemctl --user enable hearth.service/);
 });
 
 test("a `lattice` that prints no JSON fails the pass, which is logged, not the process", async () => {

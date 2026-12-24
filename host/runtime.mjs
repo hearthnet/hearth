@@ -6,6 +6,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
 
 /** Where each tool's release tarball is: a URL template with {version} and {platform}. */
@@ -121,11 +122,31 @@ export async function installTools({ home, platform = platformName(), fetchImpl 
 }
 
 /** The root of the node Hearth runs, made the first time (`lattice init`). */
-export function initManagedNode({ home, lattice }) {
-  const root = managedRoot(home);
+export async function initManagedNode({ home, lattice, free = freePort }) {
+  const root = managedRoot(home), config = join(root, "lattice.json");
   mkdirSync(root, { recursive: true });
-  if (!existsSync(join(root, "lattice.json"))) execFileSync(lattice, ["init", "--root", root], { stdio: "ignore" });
+  if (!existsSync(config)) {
+    execFileSync(lattice, ["init", "--root", root], { stdio: "ignore" });
+    // Beside another node on this machine, the usual ports are taken.
+    const made = JSON.parse(readFileSync(config, "utf8")), listen = await free(made.listen ?? 4001), rpc = await free(made.rpc ?? 8080);
+    if (listen !== made.listen || rpc !== made.rpc) writeFileSync(config, `${JSON.stringify({ ...made, listen, rpc }, null, 2)}\n`);
+  }
   return root;
+}
+
+/** Whether something listens on `port`, on every interface or on loopback alone (a bind to one can succeed beside the other). */
+async function taken(port) {
+  for (const host of ["127.0.0.1", "0.0.0.0", "::1", "::"]) {
+    const code = await new Promise((ok) => { const s = createServer(); s.once("error", (e) => ok(e.code)); s.listen({ port, host, ipv6Only: host.includes(":") }, () => s.close(() => ok())); });
+    if (code === "EADDRINUSE") return true;   // others: this machine has no such address, say
+  }
+  return false;
+}
+
+/** The first port nothing listens on, of `port` and every tenth after it. */
+export async function freePort(port) {
+  for (let p = port; p < port + 200; p += 10) if (!(await taken(p))) return p;
+  throw new Error(`no free port from ${port} to ${port + 190}`);
 }
 
 /**
@@ -146,9 +167,10 @@ const tail = (file) => { try { return readFileSync(file, "utf8").trimEnd().split
 
 // The nodes this process runs: stopped when it exits, or dies of a signal
 // nothing else here handles (Ctrl-C reaches them anyway, in its process group).
+// `watchExit` alone makes such a signal a normal exit, which ends a tunnel too.
 const owned = new Set();
 let watching = false;
-function watchExit() {
+export function watchExit() {
   if (watching) return;
   watching = true;
   process.on("exit", () => { for (const stop of owned) stop(); });
@@ -167,7 +189,7 @@ function watchExit() {
  * 75 to be started again). Resolves once it answers.
  */
 export async function runManagedNode({ home, lattice, log = console.log, timeoutMs = 180_000, pollMs = 500 }) {
-  const root = initManagedNode({ home, lattice });
+  const root = await initManagedNode({ home, lattice });
   if (await nodeAnswers(root)) return { root, stop: () => {}, owned: false, running: () => false };
   const logFile = join(root, "node.log");
   let child, exited, stopping = false;

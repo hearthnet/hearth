@@ -181,19 +181,24 @@ its loopback, so run it there.
 
 **Reachable.** When Hearth runs the node and the seller gives neither
 `--key-only` nor `--sponsor-url`, `hearth sell` makes the node reachable: it
-sets the node's public read port (`publicRead` 8082, taking writes), runs a
+sets the node's public read port (`publicRead` 8082, or the next free one, taking writes), runs a
 local proxy that serves that port and the sponsor under `/sponsor`, and opens
 a Cloudflare quick tunnel to it (cloudflared, pinned and checked like the
 node; no account). It prints the tunnel's `https://….trycloudflare.com` URL,
-which changes each time it starts; nothing on the market names it. With a
+which changes each time it starts, and has the node announce it
+(`publicReadURL`): pages find a chain's hosts by what nodes announce. A node
+takes the address when it starts, so Hearth's own, when it already runs (as a
+service), restarts for each new one: a few seconds. A `publicReadURL` you set
+yourself stays, unless it is a `trycloudflare.com` address. With a
 node of your own (`--root`, or one found beside), the tunnel is `--public`,
 and the node must already have `publicRead` and `publicSubmit` set; Hearth
-says how.
+says how. It never restarts that node: it prints how to announce the
+tunnel's address.
 
 **Keep it running.** `--install` writes units for both the node
 (Hearth's own, or the one at `--root`) and the seller, the seller after the node:
 systemd user units on Linux (`~/.config/systemd/user/hearth-node.service`,
-and `hearth.service` with `After=` and `Requires=` on it), or two launchd
+and `hearth.service` with `After=` and `Wants=` on it), or two launchd
 agents on macOS (`~/Library/LaunchAgents/net.hearth.node.plist` and
 `net.hearth.seller.plist`; launchd has no ordering, so the seller waits for
 the node itself). The node is started again after a failure exit, which
