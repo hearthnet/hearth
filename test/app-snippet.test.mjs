@@ -4,13 +4,13 @@ import { test } from "node:test";
 import { snippet } from "../app/snippet.mjs";
 
 const genesis = "bafyreicbllerm4n3yyknvd7hbwwmwtf27qubbihgp7umj6fzf7cr32zeua";
-const use = { sdkURL: "https://cdn.example/sdk@1.2.3/browser.js", chain: "Nexus/testnet/rsvp", genesis, entry: "https://entry.example", anchor: { genesis }, nodes: ["https://host.example", "https://other.example"], sponsors: ["https://a.example/sponsor", "https://b.example/sponsor"] };
+const use = { sdkURL: "https://cdn.example/sdk@1.2.3/browser.js", chain: "Nexus/testnet/rsvp", genesis, entry: "https://entry.example", nodes: ["https://host.example", "https://other.example"], sponsors: ["https://a.example/sponsor", "https://b.example/sponsor"] };
 
 test("the snippet is a whole page: it loads the pinned SDK, connects to this chain, writes once and reads it back", () => {
   const page = snippet(use);
   assert.match(page, /^<!doctype html>\n<script type="module">/);
   assert.ok(page.includes('import { connect, EndpointResolver, NodeClient } from "https://cdn.example/sdk@1.2.3/browser.js";'));
-  assert.ok(page.includes('const chain = "Nexus/testnet/rsvp"') && page.includes(`genesis: "${genesis}"`));
+  assert.ok(page.includes('const chain = "Nexus/testnet/rsvp"') && page.includes(`info.genesisHash === "${genesis}"`));
   assert.ok(page.includes('sponsors: ["https://a.example/sponsor","https://b.example/sponsor"]'));
   assert.equal(page.match(/db\.set\(/g).length, 1);
   assert.equal(page.match(/db\.get\(/g).length, 1);
@@ -60,11 +60,9 @@ test("with one host's node, the snippet says its reads trust one node", () => {
   assert.ok(one().includes("Reads trust one node") && !two().includes("Reads trust one node"));
 });
 
-test("a longer chain's snippet pins a recent block, not genesis, and says to refresh it", () => {
-  const page = snippet({ ...use, anchor: { checkpoint: "bafyreicheckpoint", height: 4321n } });
-  assert.ok(page.includes('checkpoint: "bafyreicheckpoint"') && page.includes("block 4321"));
-  assert.ok(!page.includes("genesis:"), "one pin only");
-  assert.ok(page.includes("Refresh it when you redeploy"));
+test("the page is pinned to no block: past 2,000 blocks from one, the SDK would refuse every read", async () => {
+  const options = await run(one, { up: { [A]: genesis } });
+  assert.ok(!("genesis" in options) && !("checkpoint" in options));
 });
 
 test("under the own-keys rules the snippet writes a key ending in the writer's address", () => {
