@@ -144,8 +144,9 @@ try {
   assert.ok(copied.includes("\n    node,\n"), copied);
   await theirs.route("https://cdn.jsdelivr.net/**", (route) => route.fulfill({ path: join(ROOT, "vendor/lattice-browser.js"), contentType: "text/javascript", headers: { "Access-Control-Allow-Origin": "*" } }));
   const wrong = []; theirs.on("pageerror", (e) => wrong.push(e.message));
-  await theirs.goto(`http://127.0.0.1:${PAGE}/package.json`);
-  await theirs.setContent(copied.replace("\n    node,\n", `\n    node,\n    key: ${JSON.stringify(sdk.bytesToHex(buyer.privateKey))},\n`));
+  const pasted = `http://127.0.0.1:${PAGE}/pasted`;
+  await theirs.route(pasted, (route) => route.fulfill({ contentType: "text/html", body: copied.replace("\n    node,\n", `\n    node,\n    key: ${JSON.stringify(sdk.bytesToHex(buyer.privateKey))},\n`) }));
+  await theirs.goto(pasted);
   await until("the copied code to write and read back", async () => { if (wrong.length) throw new Error(wrong.join()); return (await theirs.locator("body").innerText()) === "Hello from my page"; }, 120);
   await theirs.close(); say("The code it gives, pasted into a page, writes and reads back");
 

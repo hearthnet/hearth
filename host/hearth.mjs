@@ -482,14 +482,16 @@ ${argv.map((a) => `    <string>${xml(a)}</string>`).join("\n")}
 }
 
 /** The installed seller service in `home`, if there is one, and the command that stops it for good. */
-export function installedSeller({ platform, home }) {
+export function installedSeller({ platform, home, root, key }) {
+  // Another node's seller may be the one installed: only the one that runs on this `root` (with a remote node, with this `key`).
+  const own = (file, word) => { try { const at = readFileSync(file, "utf8"); return (root ? at.includes(word("--root", root)) : at.includes(word("--key", key))); } catch { return false; } };
   if (platform === "linux") {
     const file = join(home, ".config/systemd/user/hearth.service");
-    return existsSync(file) ? { file, stop: ["systemctl", "--user", "disable", "--now", "hearth.service"] } : undefined;
+    return own(file, (flag, value) => ` ${flag} ${systemdWord(value)} `) ? { file, stop: ["systemctl", "--user", "disable", "--now", "hearth.service"] } : undefined;
   }
   if (platform === "darwin") {
     const file = join(home, "Library/LaunchAgents/net.hearth.seller.plist");
-    return existsSync(file) ? { file, stop: ["launchctl", "bootout", `gui/${process.getuid()}/net.hearth.seller`] } : undefined;
+    return own(file, (flag, value) => `<string>${flag}</string>\n    <string>${xml(value)}</string>`) ? { file, stop: ["launchctl", "bootout", `gui/${process.getuid()}/net.hearth.seller`] } : undefined;
   }
   return undefined;
 }

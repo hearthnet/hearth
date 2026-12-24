@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import * as sdk from "../vendor/lattice-sdk.js";
 import { keyFileJSON } from "../client/tx.mjs";
-import { DEFAULT_MARKET, DEFAULT_TERMS, ensureKey, fundingMessage, fundingStep, offerTerms, parseSize, periodBlocks, serviceUnits } from "../host/hearth.mjs";
+import { DEFAULT_MARKET, DEFAULT_TERMS, ensureKey, fundingMessage, fundingStep, installedSeller, offerTerms, parseSize, periodBlocks, serviceUnits } from "../host/hearth.mjs";
 import { report } from "../host/status.mjs";
 import { parseOrderValue } from "../client/records.mjs";
 import { PINNED } from "../host/runtime.mjs";
@@ -94,6 +94,19 @@ test("funding waits until the key holds the market coin its writes cost", () => 
   assert.equal(fundingMessage({ address: HOST, need: need(2n), interval: "30" }),
     `Send at least 3 coin on Nexus/testnet/lodger to ${HOST}, from any account that holds some, or earn it with this machine: hearth earn --sponsor <url>; this seller waits and checks again every 30 s.`);
   assert.equal(fundingMessage({ address: HOST, need: need(3n), interval: "30" }), undefined, "covered: it writes");
+});
+
+test("the installed seller is this node's only when its service runs on this node", () => {
+  for (const platform of ["linux", "darwin"]) for (const root of ["/srv/node", "/srv/my & node"]) {
+    const home = mkdtempSync(join(tmpdir(), "hearth-installed-")), key = "/k/seller.json";
+    assert.equal(installedSeller({ platform, home, root, key }), undefined, "none installed");
+    const command = ["/usr/bin/node", "/opt/hearth.mjs", "sell", "--root", root, "--market", "Nexus/hearth", "--key", key, "--interval", "30"];
+    for (const unit of serviceUnits({ platform, home, command, nodeCommand: ["lattice", "up", "--root", root], path: "/bin" }).units) { mkdirSync(dirname(unit.file), { recursive: true }); writeFileSync(unit.file, unit.content); }
+    assert.match(installedSeller({ platform, home, root, key }).stop.join(" "), /bootout .*net\.hearth\.seller|disable --now hearth\.service/);
+    assert.equal(installedSeller({ platform, home, root: "/srv/other", key: "/srv/other/hearth/seller.json" }), undefined, `${platform}: another node's seller is left alone`);
+    assert.equal(installedSeller({ platform, home, root: root.slice(0, -1), key }), undefined);
+    assert.ok(installedSeller({ platform, home, key })); assert.equal(installedSeller({ platform, home, key: "/k/other.json" }), undefined);
+  }
 });
 
 test("--install writes units for the node and the seller, the seller after the node, and only says how to load them", () => {

@@ -40,7 +40,9 @@ const account = () => { const privateKey = sdk.generatePrivateKey(); return { pr
 // `bank` holds the market's premine; the seller's key starts with nothing.
 const [miner, bank, host] = [account(), account(), account()];
 const r = reader(sdk, node);
-const hearth = (...args) => new Promise((ok) => execFile(process.execPath, [join(ROOT, "bin/hearth.mjs"), ...args], { encoding: "utf8" }, (e, out, err) => ok({ code: e?.code ?? 0, out: out + err })));
+// A home of its own, so nothing here finds, or stops, a Hearth installed on this machine.
+const env = { ...process.env, HOME: mkdtempSync(join(tmpdir(), "hearth-seller-home-")) };
+const hearth = (...args) => new Promise((ok) => execFile(process.execPath, [join(ROOT, "bin/hearth.mjs"), ...args], { encoding: "utf8", env }, (e, out, err) => ok({ code: e?.code ?? 0, out: out + err })));
 /** The v4 market's spec (chain/spec-v4.json, with `overrides`) and policy, as `lattice child create` takes them. */
 function marketArgs(overrides) {
   const file = join(root, "market-spec.json");
@@ -85,7 +87,7 @@ try {
   const sellFlags = ["--price", "3", "--throughput", "20000", "--storage", "100000", "--period", "20", "--max-chains", "1", "--root", root, "--market", MARKET, "--lattice", LATTICE,
     "--sponsor-bin", SPONSOR, "--sponsor-port", String(ports.sponsor), "--interval", "2", "--storage-budget", "64M"];
   const out = openSync(join(root, "seller.log"), "a");
-  seller = spawn(process.execPath, [join(ROOT, "bin/hearth.mjs"), "sell", ...sellFlags], { stdio: ["ignore", out, out] });
+  seller = spawn(process.execPath, [join(ROOT, "bin/hearth.mjs"), "sell", ...sellFlags], { stdio: ["ignore", out, out], env });
   const sponsorKey = JSON.parse(await until("the sponsor's key", async () => readFileSync(join(root, "hearth/sponsor.json"), "utf8"), 60));
   assert.notEqual(sponsorKey.address, host.address);
   const sellerLog = () => readFileSync(join(root, "seller.log"), "utf8");
@@ -155,7 +157,7 @@ try {
   const tall = await height(APP), sellerPid = Number(readFileSync(join(root, "hearth/seller.pid"), "utf8"));
   process.kill(sellerPid, "SIGKILL"); await until("the seller killed", async () => seller.exitCode !== null || seller.signalCode !== null, 30);
   for (const line of execFileSync("ps", ["-A", "-ww", "-o", "pid=,command="], { encoding: "utf8" }).split("\n")) if (line.includes("lattice-sponsor") && line.includes(root)) process.kill(Number(line.trim().split(" ")[0]), "SIGTERM");
-  seller = spawn(process.execPath, [join(ROOT, "bin/hearth.mjs"), "sell", ...sellFlags], { stdio: ["ignore", out, out] });
+  seller = spawn(process.execPath, [join(ROOT, "bin/hearth.mjs"), "sell", ...sellFlags], { stdio: ["ignore", out, out], env });
   await until("the chain going on after the restart", async () => (await height(APP)) > tall + 2n, 240);
   assert.equal((await r.api("/api/block/0", APP)).hash, first.cid, "the same chain, not one begun again");
   say("killed and started again: the leased chain goes on from", tall);
@@ -185,7 +187,7 @@ try {
   assert.deepEqual([(await read()).leases.length, (await (await read()).left(host.address)).length], [0, 0], "nothing left on the market");
   await until("the sponsor gone", async () => fetch(`http://127.0.0.1:${ports.sponsor}/terms`).then(() => false, () => true), 30);
   // A service restart stays closing: it writes no offer, and exits.
-  const restarted = spawnSync(process.execPath, [join(ROOT, "bin/hearth.mjs"), "sell", ...sellFlags, "--resume"], { encoding: "utf8", timeout: 120_000 });
+  const restarted = spawnSync(process.execPath, [join(ROOT, "bin/hearth.mjs"), "sell", ...sellFlags, "--resume"], { encoding: "utf8", timeout: 120_000, env });
   assert.equal(restarted.status, 0, restarted.stdout + restarted.stderr);
   assert.match(restarted.stdout, /closed: nothing paid is left/, "a service restart closes again, and reopens nothing");
   assert.equal((await read()).offers.has(host.address), false, "still closed");

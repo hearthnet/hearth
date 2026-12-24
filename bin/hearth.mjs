@@ -256,8 +256,8 @@ function runningSeller(pidFile) {
 }
 
 /** How to pause the seller without closing its offer (`hearth stop` closes it), then run `then`. */
-function pauseHow(then) {
-  const service = installedSeller({ platform: process.platform, home: homedir() });
+function pauseHow(then, { root, key }) {
+  const service = installedSeller({ platform: process.platform, home: homedir(), root, key });
   return service ? `stop its service (${process.platform === "darwin" ? `launchctl bootout gui/$(id -u)/net.hearth.seller` : "systemctl --user stop hearth.service"}), `
     + `run ${then}, then start it again (${process.platform === "darwin" ? `launchctl bootstrap gui/$(id -u) ${service.file}` : "systemctl --user start hearth.service"})`
     : `stop it (Ctrl-C, or kill its pid), run ${then}, then start it again with the same hearth sell flags and --resume`;
@@ -282,7 +282,7 @@ if (verb === "sell-coin") {
     const privateKey = readKey(key);
     // The seller and its lattice-sponsor sign with these keys: two signers would race for the nonce.
     const pid = runningSeller(sellerFiles({ root, key }).pid);
-    if (pid) fail(`the seller (pid ${pid}) signs with the seller's key, and two signers would race for its nonces: ${pauseHow("hearth sell-coin")}. Its offer stays on sale meanwhile (hearth stop would close it).`);
+    if (pid) fail(`the seller (pid ${pid}) signs with the seller's key, and two signers would race for its nonces: ${pauseHow("hearth sell-coin", { root, key })}. Its offer stays on sale meanwhile (hearth stop would close it).`);
     if (await sponsorAnswers(port)) fail(`a sponsor answers on port ${port}: stop it before selling coin (the seller runs it beside its keys), or give --sponsor-port`);
     // Every read has a deadline; once the market is synced, so has the whole.
     const fetchImpl = timed(authed);
@@ -312,7 +312,7 @@ if (verb === "sweep") {
     if (!existsSync(sponsorKey)) fail(`no sponsor key at ${sponsorKey}`);
     // lattice-sponsor signs with the same key: two signers would race for its nonces.
     const pid = runningSeller(sellerFiles({ root, key }).pid);
-    const pause = pauseHow("hearth sweep");
+    const pause = pauseHow("hearth sweep", { root, key });
     if (pid) fail(`the seller (pid ${pid}) runs the sponsor with the sponsor's key, and two signers would race for its nonces: ${pause}. `
       + "Its offer stays on sale meanwhile (hearth stop would close it). The seller funds its first writes from the sponsor's key by itself.");
     const port = a["sponsor-port"] ?? "8650";
@@ -403,7 +403,7 @@ if (verb === "stop") {
     let pid = runningSeller(files.pid);
     if (a.now) {
       // The seller first, so nothing mines or sponsors any more.
-      const service = installedSeller({ platform: process.platform, home: homedir() });
+      const service = installedSeller({ platform: process.platform, home: homedir(), root, key });
       if (service) {
         console.log(`stopping the seller's service: ${service.stop.join(" ")}`);
         try { execFileSync(service.stop[0], service.stop.slice(1), { stdio: "inherit" }); } catch (e) { console.log(`(${e.message.split("\n")[0]}: it may not have been loaded)`); }
