@@ -19,6 +19,12 @@ export const DEFAULT_MARKET = TESTNET_MARKET.path;
  * coin a block, a block a minute.
  */
 export const DEFAULT_TERMS = { price: "1000", period: "1d", throughput: "200000", storage: "1000000" };
+/**
+ * Of the rate its miner measures, what a seller promises unless `--hashrate`
+ * says: blocks come at random, so a day's work falls short of the whole rate
+ * about half the time.
+ */
+export const PROMISE_PERCENT = 80n;
 /** Why a host sells, as `hearth sell` says when it makes the seller's key. */
 export const WHY_SELL = "You earn Hearth coin (the market's coin): buyers' leases pay the seller's key, and the blocks it makes pay its sponsor's key "
   + "(hearth sweep moves them to the seller's). Spend it on hosting from any seller on the market.";
@@ -137,13 +143,15 @@ export function periodBlocks(text, targetBlockTime) {
 
 /**
  * The offer's terms from `hearth sell`'s flags, every one checked:
- * `{ price, period, throughput, storage, under, maxChains }`, `period` in
+ * `{ price, period, throughput, storage, under, hashrate, maxChains }`, `period` in
  * market blocks when `targetBlockTime` (the market's, ms) is given (else
  * checked only), `under` the parent of `market` (the market's own parent,
  * which its node hosts) and each `--under`, sorted, each once,
- * `maxChains` undefined unless `--max-chains` limits them.
+ * `hashrate` what `--hashrate` promises each chain (undefined: the seller
+ * promises PROMISE_PERCENT of what its miner measures), `maxChains`
+ * undefined unless `--max-chains` limits them.
  */
-export function offerTerms({ price = DEFAULT_TERMS.price, period = DEFAULT_TERMS.period, throughput = DEFAULT_TERMS.throughput, storage = DEFAULT_TERMS.storage, under = [], market = DEFAULT_MARKET, "max-chains": maxChains }, targetBlockTime = 60000) {
+export function offerTerms({ price = DEFAULT_TERMS.price, period = DEFAULT_TERMS.period, throughput = DEFAULT_TERMS.throughput, storage = DEFAULT_TERMS.storage, under = [], market = DEFAULT_MARKET, hashrate, "max-chains": maxChains }, targetBlockTime = 60000) {
   for (const path of under) if (!isPath(path) || !(path === "Nexus" || path.startsWith("Nexus/"))) throw new Error(`--under is a chain's path, Nexus or under it (e.g. Nexus/testnet), not ${path}`);
   return {
     price: whole(price, "--price", "market coin a period for one chain", 1n),
@@ -151,6 +159,7 @@ export function offerTerms({ price = DEFAULT_TERMS.price, period = DEFAULT_TERMS
     throughput: whole(throughput, "--throughput", "the largest block rate a chain may have, bytes a second (maxBlockSize ÷ targetBlockTime)"),
     storage: whole(storage, "--storage", "the largest state growth a chain may have, bytes a block (maxStateGrowth)"),
     under: [...new Set([parentOf(market), ...under])].sort(),
+    hashrate: hashrate === undefined ? undefined : whole(hashrate, "--hashrate", "the hashes a second promised to each chain", 1n),
     maxChains: maxChains === undefined ? undefined : whole(maxChains, "--max-chains", "the most chains hosted at once"),
   };
 }

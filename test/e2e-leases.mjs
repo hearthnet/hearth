@@ -92,7 +92,7 @@ try {
   say("two nodes synced; everyone holds coin");
 
   // ---- the offer ----
-  let terms = formatTerms({ price: 100n, period: 60n, throughput: 200000n, storage: 1000000n, blocks: miner.address, sells: "new", under: [PARENT] });
+  let terms = formatTerms({ price: 100n, period: 60n, throughput: 200000n, storage: 1000000n, hashrate: 1000n, sells: "new", under: [PARENT] });
   const setTerms = async (text) => {
     const m = await A.market(), old = m.offers.get(host.address);
     await send(A, host, { actions: [{ key: offerKey(host.address), ...(old ? { oldValue: old } : {}), newValue: text }], payments: [] });
@@ -140,13 +140,13 @@ try {
   say("the host took the genesis off the market");
 
   // ---- terms, renewals ----
-  const old = await B.market(), stale = renewLease({ m: old, lease: leaseAt(old, APP), terms });
+  const old = await B.market(), stale = renewLease({ m: old, lease: leaseAt(old, APP), terms, payer: winner.address });
   await setTerms(terms.replace("price 100", "price 150").replace("sells new", "sells renewals"));
   const held = await balance(B, winner);
   say("renewal at the old price:", (await refused(send(B, winner, stale))).slice(0, 110));
   assert.equal(await balance(B, winner), held);
   await assert.rejects(order(B, bob, `${PARENT}/other`), /only renewals/);
-  const m1 = await B.market(), renewal = renewLease({ m: m1, lease: leaseAt(m1, APP), terms });
+  const m1 = await B.market(), renewal = renewLease({ m: m1, lease: leaseAt(m1, APP), terms, payer: eve.address });
   await send(B, eve, renewal);
   await until("the renewal", async () => leaseAt(await A.market(), APP).until === renewal.until);
   assert.equal(leaseAt(await A.market(), APP).buyer, winner.address);

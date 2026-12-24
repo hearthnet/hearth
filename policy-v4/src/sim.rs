@@ -47,10 +47,10 @@ impl Chain {
     fn skip_to(&mut self, h: u64) { assert!(h > self.height); self.height = h - 1; self.mine(&[]); }
     fn one(&mut self, t: &Tx) -> Result<(), &'static str> { self.mine(&[t.clone()])[0] }
 }
-const PRICE: i64 = 50; const PERIOD: u64 = 100;
+const RATE: u64 = 700; const PRICE: i64 = 50; const PERIOD: u64 = 100;
 const APP: &str = "Nexus/testnet/app";
-fn terms(sells: &str) -> S { format!("price {PRICE}\nperiod {PERIOD}\nthroughput 9\nstorage 9\nblocks {}\nsells {sells}\nunder Nexus\nunder Nexus/testnet", who(0)) }
-fn lv(g: usize, until: u64, b: usize) -> S { format!("{} {until} {}", who(g), who(b)) }
+fn terms(sells: &str) -> S { format!("price {PRICE}\nperiod {PERIOD}\nthroughput 9\nstorage 9\nhashrate {RATE}\nsells {sells}\nunder Nexus\nunder Nexus/testnet") }
+fn lv(g: usize, until: u64, b: usize) -> S { format!("{} {until} {} {RATE}", who(g), who(b)) }
 fn lk(h: usize, path: &str) -> S { format!("lease/{}/{path}", who(h)) }
 /// Buyer `b` writes the lease at host 0 and pays `pay`.
 fn buy(c: &Chain, b: usize, path: &str, value: S, pay: i64) -> Tx {
@@ -140,7 +140,7 @@ const G: usize = 20; const R: usize = 21;
     let mut c = market(); let two = |c: &Chain, pay| { let mut t = buy(c, 1, APP, lv(G, c.height + 1 + PERIOD, 1), pay); t.actions.push((lk(0, "Nexus/b"), None, Some(lv(R, c.height + 1 + PERIOD, 1)))); t };
     let t = two(&c, 50); assert_eq!(c.one(&t), Err("policy")); let t = two(&c, 100); assert_eq!(c.one(&t), Ok(()));
 }
-#[test] fn overflow() { let mut c = market(); for u in ["18446744073709551615", "18446744073709551616", "0111"] { let t = buy(&c, 1, APP, format!("{} {u} {}", who(G), who(1)), 50); assert_eq!(c.one(&t), Err("policy")); } }
+#[test] fn overflow() { let mut c = market(); for u in ["18446744073709551615", "18446744073709551616", "0111"] { let t = buy(&c, 1, APP, format!("{} {u} {} {RATE}", who(G), who(1)), 50); assert_eq!(c.one(&t), Err("policy")); } }
 #[test] fn a_host_can_lease_to_itself_for_the_fee() { let mut c = market(); let mut t = buy(&c, 0, APP, lv(G, 111, 0), 50); assert_eq!(c.clone().one(&t), Err("policy"), "debit listed first"); t.coin.reverse(); assert_eq!(c.one(&t), Ok(()), "credit listed first"); assert_eq!(c.coin[&who(0)], 1_000_000 - 2); }
 #[test] fn griefing_by_renewal_pays_for_the_victim() {
     let mut c = market(); let t = buy(&c, 1, APP, lv(G, 111, 1), 50); c.one(&t).unwrap(); let mine = buy(&c, 1, APP, lv(G, 211, 1), 50); let grief = buy(&c, 2, APP, lv(G, 112, 1), 50);
@@ -161,7 +161,7 @@ const G: usize = 20; const R: usize = 21;
             let n = 1 + r(3); let base = if r(2) == 0 { h } else { ou.max(h) }; let until = (base + n * PERIOD + r(3)).saturating_sub(r(4));
             let mut t = match r(12) { 0 => set_offer(&c, match r(4) { 0 => None, 1 => Some(terms("renewals")), _ => Some(terms("new")) }),
                 1 => { let mut t = drop_lease(&c, b); t.actions[0] = (lk(0, path), old.clone(), None); t }
-                _ => { let mut v = lv(G + r(3) as usize, until, b); if r(2) == 0 { if let Some(o) = &old { let p: Vec<_> = o.split(' ').collect(); v = format!("{} {until} {}", p[0], p[2]); } } buy(&c, b, path, v, n as i64 * PRICE - (r(5) == 0) as i64) } };
+                _ => { let mut v = lv(G + r(3) as usize, until, b); if r(2) == 0 { if let Some(o) = &old { let p: Vec<_> = o.split(' ').collect(); v = format!("{} {until} {} {RATE}", p[0], p[2]); } } buy(&c, b, path, v, n as i64 * PRICE - (r(5) == 0) as i64) } };
             if r(15) == 0 { t.signers = vec![who(1 + r(5) as usize)]; } if r(30) == 0 && t.actions.len() > 1 { t.actions.remove(0); }
             batch.push(t);
         }
@@ -188,4 +188,17 @@ const G: usize = 20; const R: usize = 21;
 #[test] fn a_lease_already_over_is_not_free() {
     let mut c = market(); let t = buy(&c, 1, APP, lv(G, 5, 1), 0); assert_eq!(c.one(&t), Err("policy"));
     let t = buy(&c, 1, APP, lv(G, 5, 1), 50); assert_eq!(c.one(&t), Ok(()), "a period's price buys nothing: the buyer's loss");
+}
+#[test] fn the_promised_hashrate_is_the_offers_and_only_the_buyer_takes_less() {
+    let at = |c: &Chain, b, until, rate: u64, buyer| { let v = format!("{} {until} {} {rate}", who(G), who(buyer)); buy(c, b, APP, v, 50) };
+    let mut c = market();
+    for wrong in [699, 701] { let t = at(&c, 1, 111, wrong, 1); assert_eq!(c.one(&t), Err("policy"), "the offer promises 700"); c.height -= 1; }
+    let t = at(&c, 1, 111, 700, 1); c.one(&t).unwrap();
+    let rate = |c: &mut Chain, r| { let t = set_offer(c, Some(terms("new").replace("hashrate 700", &format!("hashrate {r}")))); c.one(&t).unwrap(); };
+    rate(&mut c, 900); let t = at(&c, 3, 211, 900, 1); assert_eq!(c.one(&t), Ok(()), "a stranger renews at a higher one");
+    rate(&mut c, 100);
+    assert!(c.state[&lk(0, APP)].ends_with(" 900"), "a lower offer leaves what was promised");
+    let t = at(&c, 3, 311, 100, 1); assert_eq!(c.one(&t), Err("policy"), "but not at a lower one");
+    let t = at(&c, 3, 311, 900, 1); assert_eq!(c.one(&t), Err("policy"), "nor at one the host no longer offers");
+    let t = at(&c, 1, 311, 100, 1); assert_eq!(c.one(&t), Ok(()), "its buyer may");
 }

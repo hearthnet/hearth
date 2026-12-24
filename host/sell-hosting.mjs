@@ -5,7 +5,7 @@
 // listener, with an admin token; see README.md).
 //
 //   node host/sell-hosting.mjs (--root /var/lib/lattice | --node http://10.0.0.5:8090 --token-file token) \
-//     --market <path> --key host.json [--max-chains <n>] [--price 1000] [--period 1d] [--throughput 200000] \
+//     --market <path> --key host.json [--hashrate <hashes/s>] [--max-chains <n>] [--price 1000] [--period 1d] [--throughput 200000] \
 //     [--storage 1000000] [--under <path>]... [--sponsor-bin lattice-sponsor] [--sponsor-port 8650] [--sponsor-url https://host.example/sponsor] \
 //     [--storage-rate 10240] [--lattice /usr/local/bin/lattice] [--interval 30] [--resume]
 //
@@ -18,14 +18,16 @@
 //
 // Its offer, `offer/<seller>` (client/leases.mjs), is the price of one chain
 // a period, the period in market blocks, the largest throughput and storage
-// a chain may have, the address its blocks pay, whether it takes new chains
+// a chain may have, the hash rate it promises each chain (--hashrate, else
+// PROMISE_PERCENT of the rate its miner measured over its first minute, when
+// the offer is first written), whether it takes new chains
 // or renewals only (from --max-chains on), and the parents it sells under:
 // the market's parent and each --under. It keeps each parent hosted (in its
 // fragment, below); the offer lists only those its node serves, and is
 // closed while it serves none. It runs only on a market whose policy is the
 // v4 one (`leaseMismatch`), and stops on any other. It writes the offer once
 // its key holds the fees of the offer and its close, and again, in place,
-// whenever its terms or that address change. Beside the node, until the key
+// whenever its terms change. Beside the node, until the key
 // holds them, the seller moves them from the sponsor key's block rewards
 // before it starts lattice-sponsor, so nothing else signs with that key;
 // until that key holds enough, it says it waits for them, or how to send or
@@ -45,7 +47,8 @@
 // `launch-pins-<market>.json` beside its key). One node runs one seller: its
 // unpinning knows only its own launches.
 //
-// Each pass prints both keys' balances, the chains it is paid to host, and
+// Each pass prints both keys' balances, the chains it is paid to host, every
+// ten minutes what each got against what it was promised, and
 // the storage its sponsor pinned against --storage-budget, as its `GET
 // /terms` reports it (host/status.mjs; `hearth status` prints the same
 // once).
@@ -83,8 +86,8 @@ const { formatTerms, leaseMarket, leaseMismatch, offerKey, parseTerms } = await 
 const { isHTTPS } = await import(join(HERE, "../client/records.mjs"));
 const { recordsBody, submit, keyFileJSON } = await import(join(HERE, "../client/tx.mjs"));
 const { ordered, sellerChains, fundingMessage, fundingStep, burn, burnChain, parseAmount, rpcPort, nodeSecret, authedFetch,
-  nodeVersion, chainSync, ensureKey, operatorRPC, sellerFiles, startsReopened, parseSize, offerTerms, unservedParents, DEFAULT_STORAGE_RATE, DEFAULT_STORAGE_BUDGET } = await import(join(HERE, "hearth.mjs"));
-const { paidChains, report, REMOTE_STORAGE } = await import(join(HERE, "status.mjs"));
+  nodeVersion, chainSync, ensureKey, operatorRPC, sellerFiles, startsReopened, parseSize, offerTerms, unservedParents, DEFAULT_STORAGE_RATE, DEFAULT_STORAGE_BUDGET, PROMISE_PERCENT } = await import(join(HERE, "hearth.mjs"));
+const { paidChains, promiseLines, report, REMOTE_STORAGE } = await import(join(HERE, "status.mjs"));
 const { launchPins, launchPinsFile } = await import(join(HERE, "launch.mjs"));
 const { genesisFiles, hostState, leasePass } = await import(join(HERE, "leases.mjs"));
 const { miner } = await import(join(HERE, "pace.mjs"));
@@ -94,7 +97,7 @@ const { values: args } = parseArgs({
   options: {
     root: { type: "string" }, node: { type: "string" }, "token-file": { type: "string" },
     market: { type: "string" }, key: { type: "string" }, "max-chains": { type: "string" },
-    price: { type: "string" }, period: { type: "string" }, throughput: { type: "string" }, storage: { type: "string" },
+    price: { type: "string" }, period: { type: "string" }, throughput: { type: "string" }, storage: { type: "string" }, hashrate: { type: "string" },
     under: { type: "string", multiple: true },
     lattice: { type: "string", default: "lattice" },
     interval: { type: "string", default: "30" }, once: { type: "boolean", default: false }, fee: { type: "string" },
@@ -185,11 +188,12 @@ async function send(actions) {
   return submit(sdk, rpcURL(), recordsBody({ signer: self, nonce, chainPath: marketPath.split("/"), actions, fee }), privateKey, authed);
 }
 
-let underLine;
+let underLine, rateLine;
 /**
  * The offer's text to write now, or undefined when the market already says
  * exactly that: its terms from the flags (the period at the market's block
- * time), the address its blocks pay, the parents it sells under that its
+ * time), the hash rate it promises (--hashrate, else the one on the market,
+ * else from the miner's measured rate; none yet: it waits), the parents it sells under that its
  * node serves now, and new chains or, with --max-chains of them leased,
  * renewals only. null (close it) when its node serves none of them.
  */
@@ -202,7 +206,14 @@ async function nextOffer(m, old) {
   const spec = await node().api("/api/chain/spec", marketPath);
   const terms = offerTerms(args, spec.targetBlockTime);
   const full = terms.maxChains !== undefined && BigInt(paidChains(m, self).size) >= terms.maxChains;
-  const text = formatTerms({ ...terms, blocks: sponsorAddress, sells: full ? "renewals" : "new", under: served });
+  const measured = BigInt(Math.round(mine?.rate() ?? 0));
+  const hashrate = terms.hashrate ?? parseTerms(old)?.hashrate ?? (measured > 0n ? (measured * PROMISE_PERCENT) / 100n : undefined);
+  if (hashrate === undefined) {
+    const line = "the offer waits for the miner's first minute, to promise a hash rate it can keep (or give --hashrate)";
+    if (line !== rateLine) log((rateLine = line));
+    return undefined;
+  }
+  const text = formatTerms({ ...terms, hashrate, sells: full ? "renewals" : "new", under: served });
   return text === old ? undefined : text;
 }
 
@@ -229,7 +240,7 @@ async function ensureBurn() {
 
 // ---- one pass ----
 
-let checked = false, marketRuns = false, syncLine, sponsor, mine, funded = false, fundLine, state;
+let checked = false, marketRuns = false, syncLine, sponsor, mine, funded = false, fundLine, state, measuredAt = 0;
 /** What its launches pinned on this market, beside its key: all it ever unpins. */
 const pinned = launchPins(launchPinsFile(dirname(resolve(args.key)), marketPath), (line) => log(line));
 
@@ -333,6 +344,8 @@ async function pass() {
   const [sellerAccount, sponsorAccount] = await Promise.all([n.account(marketPath, self), n.account(marketPath, sponsorAddress)]);
   log(report({ market: marketPath, height: m.height, seller: { address: self, balance: sellerAccount.balance }, sponsor: { address: sponsorAddress, balance: sponsorAccount.balance },
     paid, sells: parseTerms(m.offers.get(self))?.sells, storage: root ? await sponsorStorage(args["sponsor-port"]) : REMOTE_STORAGE }).join("\n  "));
+
+  if (paid.size && Date.now() - measuredAt >= 600_000) { measuredAt = Date.now(); for (const line of await promiseLines({ n, m, self })) log(line); }
 
   // The market, the parents it sells under and every chain it hosts this
   // pass, with the chains above each; then each leased genesis not launched yet.

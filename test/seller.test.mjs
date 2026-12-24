@@ -40,7 +40,7 @@ test("the miner mines every chain the node hosts, every level paying the sponsor
       requests.push(JSON.parse(body));
       const workID = `w${n++}`;
       return json(res, { workID, prefixHex: createHash("sha256").update(workID).digest("hex"), searchTarget: `0x${MAX.toString(16)}`,
-        chains: hosted.map((p) => ({ chainPath: p.split("/"), target: `0x${(p.endsWith("app") ? MAX : 0n).toString(16)}`, height: "3" })) });
+        chains: hosted.map((p) => ({ chainPath: p.split("/"), target: `0x${(p.endsWith("app") ? MAX : 0n).toString(16)}`, height: String(3 + work.length) })) });
     }
     if (url.pathname === "/mining/work") { work.push(JSON.parse(body)); return json(res, { disposition: "childOnly" }); }
     json(res, {}, 404);
@@ -55,6 +55,30 @@ test("the miner mines every chain the node hosts, every level paying the sponsor
   assert.deepEqual(work.slice(0, 3).map((w) => w.workID), ["w0", "w1", "w2"], "one hit a template");
   assert.ok(lines.includes("mined Nexus/testnet/app@3: childOnly"), lines.join("\n"));
   assert.equal(m.rate(), 0, "no rate before its first minute");
+});
+
+test("right after a block the node may still give its height: the miner makes no second one there, and goes on with the other chains", async () => {
+  // `fast` clears every hash and `slow` one in 2,000; the node takes `fast`'s blocks only after 5 more templates.
+  const work = []; let n = 0, height = 1, behind = 0;
+  const node = await listen((req, res, body) => {
+    const url = new URL(req.url, "http://x");
+    if (url.pathname === "/config") return json(res, { status: { chains: [{ path: "Nexus/fast", actual: "hosted" }, { path: "Nexus/slow", actual: "hosted" }] } });
+    if (url.pathname === "/mining/templates") {
+      if (behind && --behind === 0) height++;
+      const prefix = createHash("sha256").update(`w${n++}`).digest();
+      return json(res, { workID: `${height}:${prefix.toString("hex")}`, prefixHex: prefix.toString("hex"), searchTarget: `0x${MAX.toString(16)}`,
+        chains: [["fast", MAX, height], ["slow", MAX / 2000n, 100 + work.filter((w) => w.slow).length]].map(([c, target, h]) => ({ chainPath: ["Nexus", c], target: `0x${target.toString(16)}`, height: String(h) })) });
+    }
+    const { workID, nonce } = JSON.parse(body), [h, prefix] = workID.split(":"), be = Buffer.alloc(8); be.writeBigUInt64BE(BigInt(nonce));
+    const slow = BigInt(`0x${createHash("sha256").update(Buffer.from(prefix, "hex")).update(be).digest("hex")}`) <= MAX / 2000n;
+    work.push({ fast: h, slow }); behind ||= 6; json(res, { disposition: "childOnly" });
+  });
+  const m = miner({ rpc: node.url, fetchImpl: (...x) => fetch(...x), to: PAYS, log: () => {}, batch: 1000n, idle: 20 });
+  while (work.length < 20) await new Promise((r) => setTimeout(r, 10));
+  m.stop(); await m.done; node.close();
+  const alone = work.filter((w) => !w.slow).map((w) => w.fast);
+  assert.equal(new Set(alone).size, alone.length, "no height of the fast chain made twice for its own sake");
+  assert.ok(work.some((w) => w.slow), "the slow chain's hits still count meanwhile");
 });
 
 test("with no chain in its template yet, the miner says so and waits", async () => {

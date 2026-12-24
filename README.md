@@ -32,7 +32,7 @@ blocks it makes pay its sponsor's key, 1,000 coin a market block.
 You need Node.js 22 or later, on macOS (Apple silicon) or Linux (x86-64):
 
 ```
-npx @hearthnet/hearth sell        # [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--max-chains <n>]
+npx @hearthnet/hearth sell        # [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--hashrate <hashes/s>] [--max-chains <n>]
 ```
 
 Hearth runs the node it sells from. The first time, it downloads a pinned
@@ -72,14 +72,18 @@ price 1000            coin per period for one chain
 period 1440           market blocks a period lasts
 throughput 200000     the largest block rate it takes: maxBlockSize / targetBlockTime, bytes a second
 storage 1000000       the largest maxStateGrowth it takes, bytes a block
-blocks bafyrei...     the address its blocks pay: its sponsor's key
+hashrate 1700000      hashes per second it promises each chain, whoever mines it
 sells new             new chains and renewals, or `renewals` only
 under Nexus/testnet   a parent it sells under: one line each, at least one, sorted, each once
 ```
 
 `--price` is whole market coin, at least 1; `--period` is market blocks,
 or hours, days or weeks (`12h`, `1d`, `2w`) at the market's block time;
-`--throughput` is bytes a second and `--storage` bytes a block. With
+`--throughput` is bytes a second and `--storage` bytes a block.
+`--hashrate` is the hash rate promised to each chain; without it the seller
+promises 80% of what its miner measures over its first minute (blocks come
+at random, so a day's work falls short of the whole rate about half the
+time), and keeps that promise until the flag changes it. With
 `--max-chains <n>` the offer sells renewals only while `n` chains are leased,
 and new ones again once a lease ends; a few more may land before the change
 does. A buyer pays the price for the chain it leases alone, which must be a
@@ -105,7 +109,7 @@ out, it only says what to send, earn or sweep.
 
 **Leases.** Each pass, at the market's tip, the seller reads its leases
 (`lease/<seller>/<path>`: the genesis, the market block it is paid until, the
-buyer). For each one it lists the chain and every chain above it (but Nexus)
+buyer, the hash rate promised). For each one it lists the chain and every chain above it (but Nexus)
 in its fragment of the node's configuration (below), and launches the chain
 from the genesis its buyer left on the market (`host/leases.mjs`): it keeps
 its own copy (`<root>/hearth/genesis-<market>/`), pins the genesis's Volumes
@@ -123,7 +127,8 @@ seller says so.
 
 **Status.** Each pass prints both keys' balances on the market, what the
 offer sells now, the chains it is paid to host and until which market block,
-and the storage its sponsor has pinned against its budget (its `GET /terms`;
+what each got in the last day against its promise (every ten minutes), and
+the storage its sponsor has pinned against its budget (its `GET /terms`;
 not read with `--node`, whose sponsor runs beside the remote node). `hearth
 status` prints the same once, with a deadline on every read: it never waits
 for a sync, and says `market not synced (height X of Y)` instead.
@@ -242,10 +247,17 @@ for a backoff.
 
 ## Checking a host
 
-An offer says nothing of its host's hash rate. Its `blocks` line names the address
-its blocks pay, so a buyer reads what a host's blocks did on its own node:
-`creditedHashrate` in `client/mining.mjs` sums the work (2^256 / (target + 1)
-a block) each address is credited on a chain.
+A buyer pays for a result: its chain gets the hash rate its lease names,
+whoever mines it. `deliveredHashrate` in `client/leases.mjs` reads that from
+the chain's own blocks, up to now, so a chain nobody mines falls behind: a
+block at `target` stands for 2^256 / (target + 1) hashes. Under 30 blocks it
+gives no rate, and a new chain is short of any promise until its difficulty
+has caught up.
+
+Nothing enforces the promise: the market sees no other chain's work, and no
+policy can hold a payment back. A buyer that is let down does not renew, and
+anyone can read what a host's chains get before leasing from it. Only running
+chains can be read: a host deletes a chain once its lease has ended.
 
 ## Burns
 
@@ -323,7 +335,7 @@ judge. The policy (`policy-v4/src/lib.rs`):
 | Key | Written by | Value |
 |---|---|---|
 | `offer/<host>` | the host. Others may only assert it, beside a lease that pays the host | the lines above |
-| `lease/<host>/<path>` | started by its buyer where there is none or the last has ended; renewed by anyone (the same genesis and buyer, a later end); removed by anyone once ended | `<genesis CID> <until> <buyer>` |
+| `lease/<host>/<path>` | started by its buyer where there is none or the last has ended; renewed by anyone (the same genesis and buyer, a later end); removed by anyone once ended | `<genesis CID> <until> <buyer> <hashrate>`: the offer's hash rate; only the buyer renews at a lower one |
 | `genesis/<host>/<genesis CID>` | the buyer, beside the lease that names it; deleted by the host | the genesis as the buyer minted it |
 
 A start pays the offer's price for each period, whole ones and at least

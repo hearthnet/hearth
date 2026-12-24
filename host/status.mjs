@@ -1,10 +1,28 @@
 // What the seller reports each pass and `hearth status` prints once: both
 // keys' balances, the chains it is paid to run, and the storage its sponsor
 // has pinned against its budget (its `/terms`).
+import { deliveredHashrate } from "../client/leases.mjs";
+import { formatRate } from "../client/mining.mjs";
 import { formatBytes } from "./hearth.mjs";
 
 /** The host `self`'s live leases in `m` (`leaseMarket`): each path → the market block it is paid until. */
 export const paidChains = (m, self) => new Map(m.leases.filter((l) => l.host === self && l.live).map((l) => [l.path, l.until]));
+
+/**
+ * What each chain the host `self` is paid to run got in the last day
+ * against what it was promised: a line each. `n` is a reader of a node
+ * running them.
+ */
+export async function promiseLines({ n, m, self }) {
+  const lines = [];
+  for (const l of m.leases.filter((x) => x.host === self && x.live)) {
+    const got = await deliveredHashrate(n, l.path).catch((e) => ({ error: e.message }));
+    lines.push(`${l.path}: promised ${formatRate(l.hashrate)}, ` + (got.error ? `not read (${got.error})`
+      : got.rate === undefined ? `${got.blocks} blocks in the last day, too few to tell`
+      : `got ${formatRate(got.rate)}${got.rate < l.hashrate ? ": SHORT of the promise, and its buyer sees it" : ""}`));
+  }
+  return lines;
+}
 
 /** The report's storage line with a remote node (`--node`). */
 export const REMOTE_STORAGE = "storage: not read with --node (the sponsor runs beside the remote node; run hearth status there)";

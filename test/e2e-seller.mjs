@@ -18,7 +18,7 @@ import * as sdk from "../vendor/lattice-sdk.js";
 import { keyFileJSON } from "../client/tx.mjs";
 import { reader } from "../client/market.mjs";
 import { recordsBody, submit } from "../client/tx.mjs";
-import { leaseMarket, parseTerms, renewLease, startLease } from "../client/leases.mjs";
+import { deliveredHashrate, leaseMarket, parseTerms, renewLease, startLease } from "../client/leases.mjs";
 import { loadGenesis } from "../vendor/lattice-genesis.js";
 import { chainSpec, mintGenesis } from "../app/genesis.mjs";
 
@@ -91,7 +91,9 @@ try {
   const sellerLog = () => readFileSync(join(root, "seller.log"), "utf8");
   const read = () => leaseMarket(sdk, r, MARKET), offerNow = async () => parseTerms((await read()).offers.get(host.address));
   const offer = await until("the offer", offerNow, 300);
-  assert.deepEqual(offer, { price: 3n, period: 20n, throughput: 20000n, storage: 100000n, blocks: sponsorKey.address, sells: "new", under: ["Nexus/testnet"] }, "its blocks pay the sponsor's key");
+  assert.deepEqual({ ...offer, hashrate: undefined }, { price: 3n, period: 20n, throughput: 20000n, storage: 100000n, hashrate: undefined, sells: "new", under: ["Nexus/testnet"] });
+  const measured = BigInt(/miner: (\d+) hashes per second/.exec(sellerLog())[1]);
+  assert.equal(offer.hashrate, (measured * 80n) / 100n, "four fifths of the rate its miner measured");
   // Its fees came from the sponsor key's block rewards, moved before lattice-sponsor started.
   assert.equal((await r.account(MARKET, host.address)).nonce > 0n, true);
   assert.match(sellerLog(), /moving 2 market coin of the sponsor key's block rewards to the seller's key for its offer and its close/);
@@ -133,15 +135,21 @@ try {
   const APP = "Nexus/testnet/app", genesisDir = join(root, "hearth/genesis-Nexus_testnet_hosts");
   // A new chain's first blocks come as fast as they can be made, until its difficulty catches up.
   await until("the market's pace to settle", async () => { const h = await height(MARKET); await sleep(15000); return (await height(MARKET)) - h <= 10n; }, 900);
-  const first = await lease(APP, 4n);
+  const first = await lease(APP, 6n);
   await until("the leased chain, its premine paid", async () => (await balance(APP, bank.address)) >= 1000n, 120);
   await until("renewals only at the limit", async () => (await offerNow()).sells === "renewals", 120);
   await assert.rejects(lease("Nexus/testnet/second", 1n), /only renewals/);
   say(`sold ${APP} to market block ${first.until}; full, so renewals only`);
   await until("its genesis taken off the market", async () => !(await (await read()).left(host.address)).length, 240);
   assert.ok(existsSync(join(genesisDir, `${first.cid}.json`)), "the host keeps its own copy");
-  const m1 = await read(), renewal = renewLease({ m: m1, lease: await at(APP), terms: m1.offers.get(host.address) });
+  const m1 = await read(), renewal = renewLease({ m: m1, lease: await at(APP), terms: m1.offers.get(host.address), payer: bank.address });
   await send(renewal); await until("the renewal", async () => (await at(APP)).until === renewal.until, 120);
+
+  // ---- what it got ----
+  const got = await until("enough blocks to tell", async () => { const d = await deliveredHashrate(r, APP); return d.rate !== undefined && d; }, 240);
+  say(`promised ${(await at(APP)).hashrate} hashes a second; the chain got ${got.rate} over ${got.blocks} blocks`);
+  const seen = await hearth("status", "--root", root, "--market", MARKET, "--lattice", LATTICE, "--sponsor-port", String(ports.sponsor));
+  assert.match(seen.out, /Nexus\/testnet\/app: promised [\d.]+ [kM]?H\/s, got [\d.]+ [kM]?H\/s/, seen.out);
 
   // ---- killed mid-lease, and started again ----
   const tall = await height(APP), sellerPid = Number(readFileSync(join(root, "hearth/seller.pid"), "utf8"));

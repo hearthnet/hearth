@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as sdk from "../vendor/lattice-sdk.js";
-import { LEASE_POLICY, formatLease, formatTerms, genesisKey, leaseKey, parseLease, parseTerms, renewLease, startLease } from "../client/leases.mjs";
+import { ENOUGH_BLOCKS, LEASE_POLICY, deliveredHashrate, formatLease, formatTerms, genesisKey, leaseKey, parseLease, parseTerms, renewLease, startLease } from "../client/leases.mjs";
 import { moduleCID } from "../client/records.mjs";
 import { launchPins } from "../host/launch.mjs";
 import { genesisFiles, hostState, leasePass, SETTLED } from "../host/leases.mjs";
@@ -15,9 +15,9 @@ import { MODULE_CID, mint } from "./minted.mjs";
 
 const who = (n) => sdk.accountFromPrivateKey(new Uint8Array(32).fill(n)).address;
 const [HOST, ANN, BOB] = [who(1), who(2), who(3)], PATH = "Nexus/testnet/app";
-const T = { price: 100n, period: 60n, throughput: 200000n, storage: 1000000n, blocks: HOST, sells: "new", under: ["Nexus", "Nexus/testnet"] }, TERMS = formatTerms(T);
+const T = { price: 100n, period: 60n, throughput: 200000n, storage: 1000000n, hashrate: 5000n, sells: "new", under: ["Nexus", "Nexus/testnet"] }, TERMS = formatTerms(T);
 const G1 = mint(PATH), G2 = mint(PATH, { timestamp: 1_800_000_001_000 });
-const lease = (g, until, buyer, height) => ({ key: leaseKey(HOST, PATH), text: formatLease({ genesis: g.cid, until, buyer }), host: HOST, path: PATH, genesis: g.cid, until, buyer, live: until > height + 1n });
+const lease = (g, until, buyer, height) => ({ key: leaseKey(HOST, PATH), text: formatLease({ genesis: g.cid, until, buyer, hashrate: 5000n }), host: HOST, path: PATH, genesis: g.cid, until, buyer, hashrate: 5000n, live: until > height + 1n });
 const market = (height, leases = [], left = []) => ({ height, offers: new Map([[HOST, TERMS]]), leases, left: async () => left.map((g) => g.cid), genesis: async (_, cid) => left.find((g) => g.cid === cid)?.value });
 
 test("chain/spec-v4.json names chain/policy-v4.wasm", () => {
@@ -29,8 +29,8 @@ test("chain/spec-v4.json names chain/policy-v4.wasm", () => {
 test("terms and leases read back as written, and nothing else parses", () => {
   assert.deepEqual(parseTerms(TERMS), T);
   for (const bad of [`${TERMS}\n`, TERMS.replace("sells new", "sells all"), TERMS.replace("price 100", "price 0"), TERMS.replace("period 60", "period 060"), TERMS.split("\nunder")[0], undefined]) assert.equal(parseTerms(bad), undefined);
-  assert.deepEqual(parseLease(formatLease({ genesis: G1.cid, until: 5n, buyer: ANN })), { genesis: G1.cid, until: 5n, buyer: ANN });
-  for (const bad of ["", `${G1.cid} 5`, `${G1.cid} 05 ${ANN}`, `${G1.cid} 5 ${ANN} x`, undefined]) assert.equal(parseLease(bad), undefined);
+  assert.deepEqual(parseLease(formatLease({ genesis: G1.cid, until: 5n, buyer: ANN, hashrate: 7n })), { genesis: G1.cid, until: 5n, buyer: ANN, hashrate: 7n });
+  for (const bad of ["", `${G1.cid} 5 ${ANN}`, `${G1.cid} 05 ${ANN} 7`, `${G1.cid} 5 ${ANN} x`, `${G1.cid} 5 ${ANN} 7 8`, undefined]) assert.equal(parseLease(bad), undefined);
 });
 
 test("a buyer is stopped before signing what the host would not run", () => {
@@ -40,9 +40,12 @@ test("a buyer is stopped before signing what the host would not run", () => {
   assert.throws(() => ask({ terms: TERMS.replace("storage 1000000", "storage 1") }), /storage/);
   assert.throws(() => ask({ terms: TERMS.replace("sells new", "sells renewals") }), /only renewals/);
   assert.throws(() => ask({}, market(10n, [lease(G2, 50n, BOB, 10n)])), /leased at this host until market block 50/);
-  assert.equal(ask({}, market(60n, [lease(G2, 50n, BOB, 60n)])).actions[1].oldValue, `${G2.cid} 50 ${BOB}`, "an ended one is replaced");
+  assert.equal(ask({}, market(60n, [lease(G2, 50n, BOB, 60n)])).actions[1].oldValue, `${G2.cid} 50 ${BOB} 5000`, "an ended one is replaced");
   assert.equal(renewLease({ m: market(10n), lease: lease(G1, 50n, ANN, 10n), terms: TERMS }).until, 110n);
   assert.equal(renewLease({ m: market(90n), lease: lease(G1, 50n, ANN, 90n), terms: TERMS }).until, 151n, "a lapsed one from the next block");
+  const less = { m: market(10n), lease: lease(G1, 50n, ANN, 10n), terms: TERMS.replace("hashrate 5000", "hashrate 1000") };
+  assert.throws(() => renewLease({ ...less, payer: BOB }), /promises 1000 hashes a second, less than this lease's 5000: only its buyer/);
+  assert.match(renewLease({ ...less, payer: ANN }).actions[1].newValue, / 1000$/);
 });
 
 /** A host over a node that runs the first genesis launched at a path until the path is dropped; `again` starts it anew on the same disk. */
@@ -150,4 +153,14 @@ test("`hearth stop` closes the offer past the seller's own waiting write: sent a
   const sdkFee = (payload) => { const text = JSON.stringify(payload); const m = /"delta":"?(-\d+)/.exec(text); assert.ok(m, text.slice(0, 400)); return Number(m[1]); };
   const done = await stop({ sdk, node: "http://127.0.0.1:1", fetchImpl, rpc: async () => { throw Object.assign(new Error(), { status: 404 }); }, privateKey: new Uint8Array(32).fill(1), market: "Nexus/testnet/hosts", every: 1, log: () => {} });
   assert.deepEqual(fees, [1, 2, 3]); assert.ok(done.closed && done.landed); assert.equal(done.paid.size, 0);
+});
+
+test("what a chain got counts every miner's blocks, up to now, and says nothing from too few", async () => {
+  const now = 1_000_000_000, work = 1000n, target = (1n << 256n) / work - 1n;
+  const chain = (n, end = now) => Array.from({ length: n }, (_, i) => ({ target, rewardRecipient: i % 2 ? ANN : BOB, timestamp: end - i * 1000 }));
+  const got = (blocks) => deliveredHashrate({ recentBlocks: async (path, { since, max }) => { assert.deepEqual([path, since], [PATH, 5]); return blocks.slice(0, max); } }, PATH, { since: 5, now });
+  assert.deepEqual(await got(chain(101)), { rate: 1000n, blocks: 101, last: now }, "a block of 1,000 hashes each second, by two miners");
+  assert.equal((await got(chain(101, now - 100_000))).rate, 500n, "no block for as long again: half");
+  assert.deepEqual(await got(chain(ENOUGH_BLOCKS - 1)), { blocks: ENOUGH_BLOCKS - 1, last: now });
+  assert.deepEqual(await got([]), { blocks: 0, last: undefined });
 });

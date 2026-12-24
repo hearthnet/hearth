@@ -4,8 +4,12 @@
 //!   Anyone else may only assert them unchanged, beside a lease that pays that
 //!   host: an assert and a write of one key cannot share a block, so a free
 //!   one could hold off the host's edits.
-//! - `lease/<host>/<path>`, `<genesis CID> <until> <buyer>`: the host is paid
-//!   to run that genesis at `<path>` in every block below `<until>`. It starts
+//! - `lease/<host>/<path>`, `<genesis CID> <until> <buyer> <hashrate>`: the
+//!   host is paid to run that genesis at `<path>` in every block below
+//!   `<until>`, and to see that the chain gets `<hashrate>` hashes a second,
+//!   whoever mines it. That is the offer's rate, a promise anyone can check
+//!   from the chain's own blocks and nothing here enforces; only the buyer
+//!   renews at a lower one. It starts
 //!   where there is none or the last one ended, is renewed by anyone (same
 //!   genesis and buyer, a later `until`), and is removed by anyone once ended.
 //!   Two buyers of one path write one key, so the second never lands and pays
@@ -29,8 +33,8 @@ pub fn validate(context: &[u8], scratch: &mut [u32]) -> bool {
     })().is_some()
 }
 
-struct Lease<'a> { genesis: &'a [u8], until: u64, buyer: &'a [u8] }
-struct Offer<'a> { price: u64, period: u64, new: bool, under: &'a [u8] }
+struct Lease<'a> { genesis: &'a [u8], until: u64, buyer: &'a [u8], hashrate: u64 }
+struct Offer<'a> { price: u64, period: u64, hashrate: u64, new: bool, under: &'a [u8] }
 
 fn check(body: &Body, signers: &Signers, height: u64, context: &[u8]) -> Option<()> {
     let mut payments = body.payments()?;
@@ -56,9 +60,11 @@ fn check(body: &Body, signers: &Signers, height: u64, context: &[u8]) -> Option<
                 let (new, terms) = (lease(new)?, asserted_offer(body, host)?);
                 sells(terms.under, path)?;
                 outside_market(context, path)?;
+                (new.hashrate == terms.hashrate).then_some(())?;
                 let from = match old {
                     Some(old) if old.genesis == new.genesis => {   // renew
                         (old.buyer == new.buyer && new.until > old.until).then_some(())?;
+                        if new.hashrate < old.hashrate { signers.is_signer(old.buyer)?; }
                         old.until.max(height)
                     }
                     old => {   // start
@@ -100,11 +106,11 @@ fn leases<'a>(body: &Body<'a>, host: &'a [u8]) -> impl Iterator<Item = Action<'a
 
 fn lease(value: &[u8]) -> Option<Lease<'_>> {
     let mut p = value.split(|&b| b == b' ');
-    let l = Lease { genesis: address(p.next()?)?, until: decimal(p.next()?)?, buyer: address(p.next()?)? };
+    let l = Lease { genesis: address(p.next()?)?, until: decimal(p.next()?)?, buyer: address(p.next()?)?, hashrate: decimal(p.next()?)? };
     p.next().is_none().then_some(l)
 }
 
-/// price, period, throughput, storage, blocks, sells (new|renewals), then sorted `under` lines.
+/// price, period, throughput, storage, hashrate, sells (new|renewals), then sorted `under` lines.
 fn offer(text: &[u8]) -> Option<Offer<'_>> {
     let mut lines = text.splitn(7, |&b| b == b'\n');
     let mut next = |name: &[u8]| lines.next()?.strip_prefix(name);
@@ -112,7 +118,7 @@ fn offer(text: &[u8]) -> Option<Offer<'_>> {
     let period = decimal(next(b"period ")?).filter(|&n| n > 0)?;
     decimal(next(b"throughput ")?)?;
     decimal(next(b"storage ")?)?;
-    address(next(b"blocks ")?)?;
+    let hashrate = decimal(next(b"hashrate ")?)?;
     let new = match next(b"sells ")? { b"new" => true, b"renewals" => false, _ => return None };
     let under = lines.next()?;
     let mut last: Option<&[u8]> = None;
@@ -122,7 +128,7 @@ fn offer(text: &[u8]) -> Option<Offer<'_>> {
         last.map_or(true, |l| l < path).then_some(())?;
         last = Some(path);
     }
-    Some(Offer { price, period, new, under })
+    Some(Offer { price, period, hashrate, new, under })
 }
 
 fn sells(under: &[u8], path: &[u8]) -> Option<()> {

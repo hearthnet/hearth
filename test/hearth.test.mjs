@@ -29,13 +29,13 @@ test("--period is market blocks, or hours, days or weeks at the market's block t
   for (const bad of ["0", "1m", "day", "1.5d", "-1d", "d", "9007199254740992", "", undefined]) assert.throws(() => periodBlocks(bad, 60000), /--period/, String(bad));
 });
 
-test("the offer's terms from flags: a price per period, the period in market blocks, limits, the market's parent and more, a cap only when given", () => {
-  assert.deepEqual(offerTerms({}), { price: 1000n, period: 1440n, throughput: 200000n, storage: 1000000n, under: ["Nexus/testnet"], maxChains: undefined }, "the defaults, a day of one-minute blocks, testnet chains");
+test("the offer's terms from flags: a price per period, the period in market blocks, limits, the market's parent and more, a promised hash rate and a cap only when given", () => {
+  assert.deepEqual(offerTerms({}), { price: 1000n, period: 1440n, throughput: 200000n, storage: 1000000n, under: ["Nexus/testnet"], hashrate: undefined, maxChains: undefined }, "the defaults, a day of one-minute blocks, testnet chains");
   assert.deepEqual(offerTerms({ market: "Nexus/hearth" }).under, ["Nexus"], "mainnet's market sells under Nexus");
   assert.deepEqual(DEFAULT_TERMS, { price: "1000", period: "1d", throughput: "200000", storage: "1000000" });
-  assert.deepEqual(offerTerms({ price: "7", throughput: "0", storage: "7", period: "12h", under: ["Nexus/testnet", "Nexus/a", "Nexus/testnet"], "max-chains": "5" }, 3000),
-    { price: 7n, period: 14400n, throughput: 0n, storage: 7n, under: ["Nexus/a", "Nexus/testnet"], maxChains: 5n }, "the market's parent always; each once, sorted");
-  for (const [flag, bad] of [["price", "0"], ["price", "1.5"], ["throughput", "-1"], ["throughput", "1.5"], ["storage", "x"], ["storage", "01"], ["max-chains", "-1"], ["max-chains", "9007199254740992"], ["period", "1y"],
+  assert.deepEqual(offerTerms({ price: "7", throughput: "0", storage: "7", period: "12h", under: ["Nexus/testnet", "Nexus/a", "Nexus/testnet"], hashrate: "5000000", "max-chains": "5" }, 3000),
+    { price: 7n, period: 14400n, throughput: 0n, storage: 7n, under: ["Nexus/a", "Nexus/testnet"], hashrate: 5000000n, maxChains: 5n }, "the market's parent always; each once, sorted");
+  for (const [flag, bad] of [["price", "0"], ["price", "1.5"], ["throughput", "-1"], ["throughput", "1.5"], ["storage", "x"], ["storage", "01"], ["hashrate", "0"], ["max-chains", "-1"], ["max-chains", "9007199254740992"], ["period", "1y"],
     ["under", ["Other"]], ["under", ["Nexus/"]], ["under", ["Nexus//a"]], ["under", [""]]]) {
     assert.throws(() => offerTerms({ [flag]: bad }), new RegExp(`--${flag}`), `${flag} ${bad}`);
   }
@@ -386,7 +386,7 @@ test("every verb takes --help", async () => {
     assert.match(out, new RegExp(`^usage: hearth ${verb} `), verb);
   }
   const sellHelp = (await hearth(["sell", "-h"])).out;
-  assert.match(sellHelp, /--price 1000\] \[--period 1d\] \[--throughput 200000\] \[--storage 1000000\]\s+\[--under <path>\]\.\.\. \[--max-chains <n>\]/);
+  assert.match(sellHelp, /--price 1000\] \[--period 1d\] \[--throughput 200000\] \[--storage 1000000\]\s+\[--under <path>\]\.\.\. \[--hashrate <hashes\/s>\] \[--max-chains <n>\]/);
   assert.match(sellHelp, /--storage-budget 256M/);
   assert.match((await hearth(["status", "-h"])).out, /--sponsor-port 8650/);
 });
@@ -394,7 +394,7 @@ test("every verb takes --help", async () => {
 test("a bad flag is refused before `hearth sell` writes anything", async () => {
   const node = await freshNode();
   try {
-    for (const bad of [["--throughput", "x"], ["--storage", "-1"], ["--period", "1m"], ["--period", "0"], ["--max-chains", "x"], ["--hashrate", "5"], ["--id", "a"], ["--storage-budget", "lots"],
+    for (const bad of [["--throughput", "x"], ["--storage", "-1"], ["--period", "1m"], ["--period", "0"], ["--max-chains", "x"], ["--hashrate", "0"], ["--id", "a"], ["--storage-budget", "lots"],
       ["--sponsor-url", "http://host.example"], ["--interval", "0"], ["--burn", "x"], ["--storage-rate", "1.5"], ["--price", "100/day"], ["--price", "0"], ["--under", "Other/x"], ["--url", "https://host.example"],
       ["--offer", "offer.json"], ["--parent", "Nexus"], ["--storage-offer", "storage.json"]]) {
       const { code, out } = await hearth(["sell", ...bad, "--root", node.root, "--once", "--lattice", node.lattice, "--sponsor-bin", node.sponsor]);
@@ -475,7 +475,7 @@ test("`hearth sell` alone sells at the default terms, and its first run says wha
     const first = await run();
     assert.equal(first.code, 0, first.out);
     assert.match(first.out, /You earn Hearth coin \(the market's coin\): buyers' leases pay the seller's key, and the blocks it makes pay its sponsor's key .*Spend it on hosting from any seller on the market\./);
-    assert.match(first.out, /offer: 1000 market coin per 1d for one chain under Nexus\/testnet, of up to 200000 bytes a second of blocks and 1000000 bytes of state growth a block; as many chains as are ordered/);
+    assert.match(first.out, /offer: 1000 market coin per 1d for one chain under Nexus\/testnet, of up to 200000 bytes a second of blocks and 1000000 bytes of state growth a block, promised 80% of what its miner measures; as many chains as are ordered/);
     const again = await run();
     assert.doesNotMatch(again.out, /You earn Hearth coin/, "said once, when the key is made");
   } finally { node.close(); }

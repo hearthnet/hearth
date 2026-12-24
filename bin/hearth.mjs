@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Hearth's seller in one command:
 //
-//   npx @hearthnet/hearth sell [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--max-chains <n>]
+//   npx @hearthnet/hearth sell [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--hashrate <n>] [--max-chains <n>]
 //
 // finds the Lattice node beside it (5.1.0 or newer), makes the seller's key
 // if there is none, and runs host/sell-hosting.mjs in the foreground, which
@@ -56,13 +56,13 @@ import { keyFileJSON } from "../client/tx.mjs";
 import { leaseMarket, leaseMismatch, parseTerms } from "../client/leases.mjs";
 import { reader } from "../client/market.mjs";
 import { OWN_LIMIT, coinLines, exchangeOf, receiptsOf, sellCoin } from "../host/coin.mjs";
-import { DEFAULT_MARKET, DEFAULT_TERMS, WHY_SELL, offerTerms, DEFAULT_STORAGE_RATE, authedFetch, burn, burnChain, chainSync, checkRoot, checkSellFlags, ensureKey, findRoot,
+import { DEFAULT_MARKET, DEFAULT_TERMS, PROMISE_PERCENT, WHY_SELL, offerTerms, DEFAULT_STORAGE_RATE, authedFetch, burn, burnChain, chainSync, checkRoot, checkSellFlags, ensureKey, findRoot,
   installedSeller, nodeSecret, nodeVersion, markClosing, markReopen, onPath, sponsorBooks, operatorRPC, parseAmount, rpcPort,
   sellerFiles, serviceUnits, sweep, waitSynced } from "../host/hearth.mjs";
 import { sponsorAnswers, sponsorBinary, sponsorStorage, unpin } from "../host/sponsor.mjs";
 import { initManagedNode, installTools, keepManagedNode, managedRoot, nodeAnswers, runManagedNode, TUNNEL } from "../host/runtime.mjs";
 import { openTunnel, PUBLIC_READ_PORT, startProxy } from "../host/public.mjs";
-import { REMOTE_STORAGE, paidChains, report } from "../host/status.mjs";
+import { REMOTE_STORAGE, paidChains, promiseLines, report } from "../host/status.mjs";
 import { stop } from "../host/stop.mjs";
 import { miner } from "../host/pace.mjs";
 import { earn } from "../host/earn.mjs";
@@ -72,7 +72,7 @@ const { name, version } = JSON.parse(readFileSync(join(HERE, "../package.json"),
 const NODE = "[--root <node root> | --node <url> --token-file <file>] [--key <file>] [--lattice <path>]";
 const VERBS = {
   sell: `hearth sell [--price ${DEFAULT_TERMS.price}] [--period ${DEFAULT_TERMS.period}] [--throughput ${DEFAULT_TERMS.throughput}] [--storage ${DEFAULT_TERMS.storage}]
-                   [--under <path>]... [--max-chains <n>]
+                   [--under <path>]... [--hashrate <hashes/s>] [--max-chains <n>]
                    [--public | --key-only] [--market ${DEFAULT_MARKET}] ${NODE}
                    [--interval 30] [--fee <n>] [--once]
                    [--sponsor-bin <path>] [--sponsor-port 8650] [--sponsor-url <https url>]
@@ -100,7 +100,7 @@ try { parsed = parseArgs({
   options: {
     root: { type: "string" }, node: { type: "string" }, "token-file": { type: "string" },
     market: { type: "string", default: DEFAULT_MARKET }, key: { type: "string" },
-    "max-chains": { type: "string" }, public: { type: "boolean" }, "key-only": { type: "boolean" },
+    hashrate: { type: "string" }, "max-chains": { type: "string" }, public: { type: "boolean" }, "key-only": { type: "boolean" },
     lattice: { type: "string" }, interval: { type: "string", default: "30" }, "storage-budget": { type: "string" }, once: { type: "boolean", default: false }, fee: { type: "string" },
     throughput: { type: "string" }, storage: { type: "string" }, period: { type: "string" }, price: { type: "string" },
     under: { type: "string", multiple: true },
@@ -321,6 +321,7 @@ if (verb === "status") {
     const [seller, sponsor] = await Promise.all([n.account(a.market, self), n.account(a.market, sponsorAddress)]);
     console.log(report({ market: a.market, height: m.height, seller: { address: self, balance: seller.balance }, sponsor: { address: sponsorAddress, balance: sponsor.balance },
       paid: paidChains(m, self), sells: parseTerms(m.offers.get(self))?.sells, storage: root ? await sponsorStorage(a["sponsor-port"] ?? "8650") : REMOTE_STORAGE }).join("\n"));
+    for (const line of await promiseLines({ n, m, self })) console.log(line);
     // The exchange: the seller's coin on sale, and the price it competes with.
     const { parent, directory } = exchangeOf(a.market);
     // Bounded reads: a page of the market's deposits for the cheapest, the seller's own by its key prefix.
@@ -485,7 +486,7 @@ try {
 
   const t = { ...DEFAULT_TERMS, ...Object.fromEntries(["price", "period", "throughput", "storage"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])) };
   console.log(`offer: ${t.price} market coin per ${t.period} for one chain under ${offerTerms(a).under.join(", ")}, `
-    + `of up to ${t.throughput} bytes a second of blocks and ${t.storage} bytes of state growth a block; ` + (a["max-chains"] !== undefined ? `renewals only once it hosts ${a["max-chains"]}` : "as many chains as are ordered"));
+    + `of up to ${t.throughput} bytes a second of blocks and ${t.storage} bytes of state growth a block, promised ${a.hashrate ? `${a.hashrate} hashes a second` : `${PROMISE_PERCENT}% of what its miner measures`}; ` + (a["max-chains"] !== undefined ? `renewals only once it hosts ${a["max-chains"]}` : "as many chains as are ordered"));
   if (a.burn) {
     console.log(`burns until ${a.burn} is burned for ${address} on ${burnChain(a["burn-chain"] ?? a.market, a.market)}, once`);
   }
@@ -494,7 +495,7 @@ try {
   const pass = (flag) => (a[flag] === undefined ? [] : [`--${flag}`, a[flag]]);
   const sponsorBin = a["sponsor-bin"]?.includes("/") ? ["--sponsor-bin", resolve(a["sponsor-bin"])] : pass("sponsor-bin");
   const sellArgs = [...where, "--market", a.market, "--key", key,
-    ...pass("max-chains"), ...pass("price"), ...pass("period"), ...pass("throughput"), ...pass("storage"), ...(a.under ?? []).flatMap((p) => ["--under", p]),
+    ...pass("hashrate"), ...pass("max-chains"), ...pass("price"), ...pass("period"), ...pass("throughput"), ...pass("storage"), ...(a.under ?? []).flatMap((p) => ["--under", p]),
     ...pass("fee"), ...pass("burn"), ...pass("burn-chain"),
     ...sponsorBin, ...pass("sponsor-port"), ...pass("sponsor-url"), ...pass("storage-rate"), ...pass("storage-budget"),
     "--interval", a.interval, ...(a.once ? ["--once"] : []), ...(a.resume ? ["--resume"] : [])];

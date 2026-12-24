@@ -2,13 +2,15 @@
 // state, read as it is.
 //
 //   offer/<host>                  the host's terms (`OFFER_LINES`, then its parents)
-//   lease/<host>/<path>           `<genesis CID> <until> <buyer>`: owed below market block `until`
+//   lease/<host>/<path>           `<genesis CID> <until> <buyer> <hashrate>`: owed below market block `until`,
+//                                 the chain promised `hashrate` hashes a second, whoever mines it
 //   genesis/<host>/<genesis CID>  the order value (records.mjs, `formatOrderValue`), until the host takes it
 import { bytesBefore, decimal, isAddress, isPath, overLimits, parentOf, parseGenesis, parseOrderValue } from "./records.mjs";
+import { creditedHashrate } from "./mining.mjs";
 import { list, get, volumeLoader } from "./state.mjs";
 
 /** The CID of chain/policy-v4.wasm: the policy whose records these are. */
-export const LEASE_POLICY = "bafyreifhidiglxxwc5ve5c7fma4b7dx5245kba3uuz2yi7v64xkpvrwvye";
+export const LEASE_POLICY = "bafyreiabvlalza6pqtuuue6agziponlxonhvq372uhklz3pn3lip6iycqy";
 
 /** Why this version must not work on the market `path` whose spec is `spec` (its policy not exactly LEASE_POLICY), or undefined. */
 export function leaseMismatch(spec, path) {
@@ -22,15 +24,15 @@ export const offerKey = (host) => `offer/${host}`;
 export const leaseKey = (host, path) => `lease/${host}/${path}`;
 export const genesisKey = (host, cid) => `genesis/${host}/${cid}`;
 
-const NUMBERS = ["price", "period", "throughput", "storage"];
+const NUMBERS = ["price", "period", "throughput", "storage", "hashrate"];
 
 /** A host's terms as stored: `sells` is `new` (new chains and renewals) or `renewals`. */
-export const formatTerms = (t) => [...NUMBERS.map((n) => `${n} ${t[n]}`), `blocks ${t.blocks}`, `sells ${t.sells}`, ...[...new Set(t.under)].sort((a, b) => (bytesBefore(a, b) ? -1 : 1)).map((p) => `under ${p}`)].join("\n");
+export const formatTerms = (t) => [...NUMBERS.map((n) => `${n} ${t[n]}`), `sells ${t.sells}`, ...[...new Set(t.under)].sort((a, b) => (bytesBefore(a, b) ? -1 : 1)).map((p) => `under ${p}`)].join("\n");
 
 /** Terms, or undefined when the text is not exactly its lines. */
 export function parseTerms(text) {
   const lines = text?.split("\n") ?? [], t = { under: [] };
-  for (const name of [...NUMBERS, "blocks", "sells"]) {
+  for (const name of [...NUMBERS, "sells"]) {
     const line = lines.shift();
     if (!line?.startsWith(`${name} `)) return undefined;
     const value = line.slice(name.length + 1);
@@ -38,19 +40,19 @@ export function parseTerms(text) {
     if (t[name] === undefined) return undefined;
   }
   for (const line of lines) t.under.push(line.startsWith("under ") ? line.slice(6) : "");
-  return t.price > 0n && t.period > 0n && isAddress(t.blocks) && ["new", "renewals"].includes(t.sells) && t.under.length && t.under.every(isPath) && formatTerms(t) === text ? t : undefined;
+  return t.price > 0n && t.period > 0n && ["new", "renewals"].includes(t.sells) && t.under.length && t.under.every(isPath) && formatTerms(t) === text ? t : undefined;
 }
 
-export const formatLease = ({ genesis, until, buyer }) => `${genesis} ${until} ${buyer}`;
+export const formatLease = ({ genesis, until, buyer, hashrate }) => `${genesis} ${until} ${buyer} ${hashrate}`;
 export function parseLease(text) {
-  const [genesis, until, buyer, ...more] = text?.split(" ") ?? [];
-  return !more.length && isAddress(genesis) && isAddress(buyer) && decimal(until) !== undefined ? { genesis, until: decimal(until), buyer } : undefined;
+  const [genesis, until, buyer, hashrate, ...more] = text?.split(" ") ?? [];
+  return !more.length && isAddress(genesis) && isAddress(buyer) && decimal(until) !== undefined && decimal(hashrate) !== undefined ? { genesis, until: decimal(until), buyer, hashrate: decimal(hashrate) } : undefined;
 }
 
 /**
  * The market at its tip, over a `reader` (market.mjs): `{ height, hash,
  * offers, leases, genesis }`. `offers` maps each host to its terms' text,
- * `leases` lists `{ key, text, host, path, genesis, until, buyer, live }`
+ * `leases` lists `{ key, text, host, path, genesis, until, buyer, hashrate, live }`
  * (`live`: owed in the next block), `genesis(host, cid)` reads what a
  * buyer left for its host, and `left(host)` lists the CIDs of all of it.
  */
@@ -97,19 +99,42 @@ export function startLease(sdk, { m, host, terms, path, value, buyer, periods = 
   const genesis = parseOrderValue(value).genesis, until = m.height + 1n + periods * t.period, amount = periods * t.price;
   return {
     until,
-    actions: [assertTerms(host, terms), { key: leaseKey(host, path), ...(old ? { oldValue: old.text } : {}), newValue: formatLease({ genesis, until, buyer }) },
+    actions: [assertTerms(host, terms), { key: leaseKey(host, path), ...(old ? { oldValue: old.text } : {}), newValue: formatLease({ genesis, until, buyer, hashrate: t.hashrate }) },
       { key: genesisKey(host, genesis), newValue: value }],
     payments: [{ to: host, amount }],
   };
 }
 
-/** The writes and payment for `periods` more of `lease` (as `leaseMarket` lists it), from its end or the next block. */
-export function renewLease({ m, lease, terms, periods = 1n }) {
+/**
+ * The writes and payment for `periods` more of `lease` (as `leaseMarket`
+ * lists it), from its end or the next block, at the hash rate the host
+ * promises now. A lower one than the lease's is the buyer's alone to take
+ * (`payer`).
+ */
+export function renewLease({ m, lease, terms, payer, periods = 1n }) {
   const t = parseTerms(terms);
   if (!t) throw new Error("the host's terms do not parse");
+  if (t.hashrate < lease.hashrate && payer !== lease.buyer) throw new Error(`the host now promises ${t.hashrate} hashes a second, less than this lease's ${lease.hashrate}: only its buyer may renew at that`);
   const from = lease.until > m.height + 1n ? lease.until : m.height + 1n, until = from + periods * t.period;
-  return { until, actions: [assertTerms(lease.host, terms), { key: lease.key, oldValue: lease.text, newValue: formatLease({ ...lease, until }) }], payments: [{ to: lease.host, amount: periods * t.price }] };
+  return { until, actions: [assertTerms(lease.host, terms), { key: lease.key, oldValue: lease.text, newValue: formatLease({ ...lease, until, hashrate: t.hashrate }) }], payments: [{ to: lease.host, amount: periods * t.price }] };
 }
 
 /** The write that removes an ended lease. */
 export const removeLease = (lease) => ({ key: lease.key, oldValue: lease.text });
+
+/** Fewer blocks than this say too little: a hash rate read from `n` blocks is off by about 1 in the square root of `n`. */
+export const ENOUGH_BLOCKS = 30;
+
+/**
+ * What the chain at `path` got, whoever mined it: `{ rate, blocks, last }`,
+ * hashes a second over its blocks since `since` (ms; the last day), at most
+ * `max` of them, and the newest one's timestamp. `reader` is of a node that
+ * serves the chain. `rate` is undefined under ENOUGH_BLOCKS blocks.
+ */
+export async function deliveredHashrate(reader, path, { since = Date.now() - 86_400_000, now = Date.now(), max = 500 } = {}) {
+  const blocks = await reader.recentBlocks(path, { since, max });
+  const last = blocks.length ? Math.max(...blocks.map((b) => b.timestamp)) : undefined;
+  if (blocks.length < ENOUGH_BLOCKS) return { blocks: blocks.length, last };
+  // To now, not to the newest block: a chain nobody mines any more falls behind. From the oldest read.
+  return { rate: creditedHashrate(blocks, { to: now }).totalRate, blocks: blocks.length, last };
+}
