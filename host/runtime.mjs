@@ -196,7 +196,7 @@ export async function runManagedNode({ home, lattice, log = console.log, timeout
   stop();
   // The node says to wipe it, but it may hold a buyer's only copy of a chain still paid for.
   if (/node store is incompatible/.test(tail(logFile))) {
-    throw new Error(`the chains in ${join(root, "chains")} were kept by an older Lattice node, and this version of Hearth can't read them. If buyers still have paid time with you, go on with the Hearth you had (npx @hearthnet/hearth@3.2.0 sell) until it ends. `
+    throw new Error(`the chains in ${join(root, "chains")} were kept by an older Lattice node, and this version of Hearth can't read them. If buyers still have paid time with you, go on with the Hearth you had (npx github:hearthnet/hearth#v3.2.0 sell) until it ends. `
       + `Then move that folder somewhere safe and run this again: the node starts afresh, with the same keys.`);
   }
   throw new Error(`the node in ${root} did not start; the end of ${logFile}:\n${tail(logFile)}`);
