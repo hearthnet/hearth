@@ -13,7 +13,10 @@ paid to their sponsor's key. Anyone else may mine a chain too, for its block
 reward.
 
 There is no server. The market is a chain with a policy; the page reads it
-from any node that hosts it and checks every record against its CID.
+from any node that hosts it and checks every record against its CID. That
+shows a record is in the block the node named, not that the block is the
+chain's: before it pays for coin on sale, the page has the market's other
+nodes confirm the sale.
 
 The market is `Nexus/hearth` on mainnet (`chain/market.json`), relaunched on
 2026-12-24 on the v4 policy, `chain/policy-v4.wasm`: hosts sell leases
@@ -119,10 +122,10 @@ once it has ended.
 
 **A chain is dropped, with its data, 20 market blocks after its lease is
 gone**, so a short reorganization of the market costs nobody a chain. When
-the market settles on another buyer's lease for a path it already runs, it
-drops the first one's chain the same way and launches the leased one, once:
-if other nodes serve a heavier chain there, that chain comes back, and the
-seller says so.
+the market settles on another buyer's lease for a path it already runs, or
+another chain has led there for 20 blocks, it drops that chain and launches
+the leased one, once: if other nodes serve a heavier chain there, that chain
+comes back, and the seller says so.
 
 **Status.** Each pass prints both keys' balances on the market, what the
 offer sells now, the chains it is paid to host and until which market block,
@@ -137,7 +140,9 @@ for a sync, and says `market not synced (height X of Y)` instead.
 level to the sponsor's key, searches it, and submits each hit. One hash
 makes a block on every carried chain whose target it clears, so each chain
 gets all of the seller's hash rate, and its difficulty settles where that
-rate makes its blocks on time. It logs the hash rate it measures each
+rate makes its blocks on time. It looks for no block easier than a quarter
+of a second of its hashing, so a chain with next to no difficulty costs the
+others little. It logs the hash rate it measures each
 minute.
 
 **Rewards.** The block rewards accumulate in the sponsor's key, on every
@@ -265,7 +270,9 @@ policy can hold a payment back. A buyer that is let down does not renew, and
 anyone can check a host before leasing from it. Its record is the chains it
 runs **now**: it deletes a chain when its lease ends, so past failures leave
 nothing to read, and a short record means unknown, not good. The page checks
-up to three of a host's chains, picked at random, and any other when asked;
+up to three of a host's chains, picked at random, and any other when asked,
+as the nodes serving them give their blocks: it cannot check that work was
+done for them, so a good record is a sign, not proof;
 it does not pick a host for a buyer when it found one of its chains short.
 
 ## Burns
