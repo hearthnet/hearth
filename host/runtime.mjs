@@ -18,11 +18,11 @@ export const RELEASES_URL = "https://lattice.build/releases.json";
  */
 export const PINNED = {
   "lattice-node": {
-    version: "5.2.0",
+    version: "7.0.1",
     bins: ["lattice", "lattice-node"],
     sha256: {
-      "macos-arm64": "f13634b3f7c340984838372e977bee709305baab3395a5323e1e891104334b77",
-      "linux-amd64": "bb985fd5121c91b08c27f1f7a3397305941d523f10b5202e8ffee6c6379e13bc",
+      "macos-arm64": "c7191e5e77aef44baf0718357afe8f22108da01b4b3e61f2431fc1f00437b46a",
+      "linux-amd64": "e880092900b16f7217cf58657df5c349aabbc82a614ab93e7f2b6b454c7844d9",
     },
   },
   "lattice-sponsor": {
@@ -194,6 +194,11 @@ export async function runManagedNode({ home, lattice, log = console.log, timeout
     await new Promise((r) => setTimeout(r, pollMs));
   }
   stop();
+  // The node says to wipe it, but it may hold a buyer's only copy of a chain still paid for.
+  if (/node store is incompatible/.test(tail(logFile))) {
+    throw new Error(`the chains in ${join(root, "chains")} were kept by an older Lattice node, and this version of Hearth can't read them. If buyers still have paid time with you, go on with the Hearth you had (npx @hearthnet/hearth@3.2.0 sell) until it ends. `
+      + `Then move that folder somewhere safe and run this again: the node starts afresh, with the same keys.`);
+  }
   throw new Error(`the node in ${root} did not start; the end of ${logFile}:\n${tail(logFile)}`);
 }
 

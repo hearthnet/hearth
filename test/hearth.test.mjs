@@ -13,6 +13,7 @@ import { keyFileJSON } from "../client/tx.mjs";
 import { DEFAULT_MARKET, DEFAULT_TERMS, ensureKey, fundingMessage, fundingStep, offerTerms, parseSize, periodBlocks, serviceUnits } from "../host/hearth.mjs";
 import { report } from "../host/status.mjs";
 import { parseOrderValue } from "../client/records.mjs";
+import { PINNED } from "../host/runtime.mjs";
 import { mint, respec } from "./minted.mjs";
 
 
@@ -308,7 +309,7 @@ test("a missing --sponsor-bin says where to get one; with none on PATH, Hearth u
     assert.match(out, /no sponsor at \/nonexistent\/lattice-sponsor: .*give --sponsor-bin <path> to one, or leave --sponsor-bin out and Hearth runs its own/);
     // None on PATH: Hearth's own, installed under ~/.hearth (here already there, so nothing downloads).
     const home = temp();
-    for (const bin of ["lattice-node-5.1.0/lattice", "lattice-node-5.1.0/lattice-node", "lattice-sponsor-1.0.0/lattice-sponsor"]) {
+    for (const bin of Object.entries(PINNED).flatMap(([tool, p]) => p.bins.map((b) => `${tool}-${p.version}/${b}`))) {
       mkdirSync(dirname(join(home, ".hearth/bin", bin)), { recursive: true });
       writeFileSync(join(home, ".hearth/bin", bin), "#!/bin/sh\nexit 1\n");
       chmodSync(join(home, ".hearth/bin", bin), 0o755);
