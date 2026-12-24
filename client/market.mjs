@@ -2,39 +2,19 @@
 // CID from a block the node names (state.mjs), so a node can withhold or
 // serve an old tip, but cannot forge a record.
 import { get, list, volumeLoader } from "./state.mjs";
-import { offerKey, parseOfferKey, parseOrderKey } from "./records.mjs";
 
 /**
- * The testnet market the web app and `hearth` use unless told otherwise:
- * its path and genesis: the v3.1 market (chain/market-v31-testnet.json),
- * whose policy reads offers as client/records.mjs does.
+ * The testnet market the web app and `hearth` use unless told otherwise,
+ * its path and genesis. It runs the v3.1 policy (chain/market-v31-testnet.json),
+ * which this version refuses: the v4 market's go here once one opens.
  */
 export const TESTNET_MARKET = { path: "Nexus/testnet/hearth-87e175", genesis: "bafyreibvqahfvcdtzv2qdhx5cmjwrsvryerfz7jpt47zdop2w5n3gi4aki" };
-
-/** The CID of chain/policy-v31.wasm: the market policy whose records this version reads and writes. */
-export const MARKET_POLICY = "bafyreiascfdu23qs7eesg7fhndhxfxp7l7mlode2jghenfsygxlgg724l4";
-
-/**
- * Why this version must not work on the market `path` whose spec is `spec`
- * (its policy not exactly MARKET_POLICY), or undefined. It reads another
- * market's offers as unparseable and would judge every order there void.
- */
-export function marketMismatch(spec, path) {
-  const cids = Array.isArray(spec?.wasmPolicies) ? spec.wasmPolicies.map((p) => p?.moduleCID) : [];
-  if (cids.length === 1 && cids[0] === MARKET_POLICY) return undefined;
-  return `${path} does not run the v3.1 market policy (${MARKET_POLICY}; it runs ${cids.join(", ") || "none"}): `
-    + "this version of Hearth reads only v3.1 offers and orders, and would judge every order there void, so it does nothing on it. "
-    + "Give --market (or ?market= and ?genesis=) a v3.1 market, or use the Hearth release made for this one.";
-}
 
 /** Where receipt state keeps a receipt: a domain-separated SHA-256 of its key, in hex. */
 export async function receiptStorageKey(key) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`lattice/receipt-state/v1\u0000${key}`));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-
-/** Blocks above a landing before a reader keeps it. */
-const RECENT = 100n;
 
 /** The most blocks a reader keeps what `recentBlocks` read of. */
 const BLOCK_FACTS = 5000;
@@ -76,61 +56,11 @@ export function reader(sdk, node, { fetchImpl = (...a) => fetch(...a), cache } =
 
   const blockFacts = new Map();  // block hash → what recentBlocks reads of it (a block never changes)
 
-  const entries = async (root, prefix) => {
-    const out = [];
-    for await (const entry of list(load, root, prefix)) out.push(entry);
-    return out;
-  };
-
-  const stateAt = async (chainPath, height) => (await block((await api(`/api/block/${height}`, chainPath)).hash)).state.generalStateCID;
-  const landings = new Map();  // order key → { landed, terms }: an order is written once and never deleted
-  /**
-   * Where an order landed: the lowest market height whose state holds its
-   * key (bisected: a key is written once and never removed), and the
-   * offer's text in that block. Kept once RECENT blocks are above it; a
-   * more recent landing is read again (a reorganization may move it).
-   */
-  async function landing(chainPath, key, ref, height) {
-    const kept = landings.get(key);
-    if (kept && kept.landed + RECENT <= height) return kept;
-    let lo = 0n, hi = height;
-    while (lo < hi) {
-      const mid = (lo + hi) / 2n;
-      if (await get(load, await stateAt(chainPath, mid), key) !== undefined) hi = mid; else lo = mid + 1n;
-    }
-    const found = { landed: lo, terms: await get(load, await stateAt(chainPath, lo), offerKey(ref.host, ref.id)) };
-    landings.set(key, found);
-    return found;
-  }
-
   return {
     node, fetch: fetchImpl, volumes, api, hasChild, tip, block,
 
-    /**
-     * Offers and orders at the tip of the market chain. `offers` maps
-     * `<host>/<id>` to the offer's text now: the terms an order placed now
-     * asserts. `orders` (renewals among them, their value `renew <genesis>`) each carry
-     * `landed`, the market height it landed at, and `terms`, the offer's
-     * text in that block: what `judge` reads.
-     */
-    async market(chainPath) {
-      const t = await tip(chainPath);
-      const root = t.state.generalStateCID;
-      const [offerEntries, orderEntries] = await Promise.all(["offer/", "order/"].map((p) => entries(root, p)));
-      const offers = new Map();
-      for (const [key, value] of offerEntries) {
-        const ref = parseOfferKey(key);
-        if (ref) offers.set(`${ref.host}/${ref.id}`, value);
-      }
-      const orders = [];
-      for (const [key, value] of orderEntries) {
-        const ref = parseOrderKey(key);
-        if (!ref) continue;
-        const { landed, terms } = await landing(chainPath, key, ref, t.height);
-        orders.push({ key, ...ref, value, landed, terms });
-      }
-      return { height: t.height, hash: t.hash, offers, orders };
-    },
+    /** The timestamp (ms) in the block `hash`, read by its CID. */
+    async timestamp(hash) { return Number(sdk.decodeCanonicalBlock((await volumes.get(hash)).rootBytes()).timestamp); },
 
     /** The spec `chainPath` runs, from its tip block by CID, or undefined when the node holds no such chain. */
     async spec(chainPath) {

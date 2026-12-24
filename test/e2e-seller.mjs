@@ -146,7 +146,7 @@ try {
   await send(renewal); await until("the renewal", async () => (await at(APP)).until === renewal.until, 120);
 
   // ---- what it got ----
-  const got = await until("enough blocks to tell", async () => { const d = await deliveredHashrate(r, APP); return d.rate !== undefined && d; }, 240);
+  const got = await until("enough blocks to tell", async () => { const d = await deliveredHashrate(r, APP, { genesis: first.cid }); return d.blocks >= 30 && d; }, 240);
   say(`promised ${(await at(APP)).hashrate} hashes a second; the chain got ${got.rate} over ${got.blocks} blocks`);
   const seen = await hearth("status", "--root", root, "--market", MARKET, "--lattice", LATTICE, "--sponsor-port", String(ports.sponsor));
   assert.match(seen.out, /Nexus\/testnet\/app: promised [\d.]+ [kM]?H\/s, got [\d.]+ [kM]?H\/s/, seen.out);

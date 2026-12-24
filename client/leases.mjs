@@ -6,7 +6,7 @@
 //                                 the chain promised `hashrate` hashes a second, whoever mines it
 //   genesis/<host>/<genesis CID>  the order value (records.mjs, `formatOrderValue`), until the host takes it
 import { bytesBefore, decimal, isAddress, isPath, overLimits, parentOf, parseGenesis, parseOrderValue } from "./records.mjs";
-import { creditedHashrate } from "./mining.mjs";
+import { creditedHashrate, workOf } from "./mining.mjs";
 import { list, get, volumeLoader } from "./state.mjs";
 
 /** The CID of chain/policy-v4.wasm: the policy whose records these are. */
@@ -17,7 +17,7 @@ export function leaseMismatch(spec, path) {
   const cids = Array.isArray(spec?.wasmPolicies) ? spec.wasmPolicies.map((p) => p?.moduleCID) : [];
   if (cids.length === 1 && cids[0] === LEASE_POLICY) return undefined;
   return `${path} does not run the v4 market policy (${LEASE_POLICY}; it runs ${cids.join(", ") || "none"}): this version of Hearth sells leases, which only a v4 market records, so it does nothing on it. `
-    + "Give --market a v4 market, or use the Hearth release made for this one.";
+    + "Give --market (or ?market= and ?genesis=) a v4 market, or use the Hearth release made for this one.";
 }
 
 export const offerKey = (host) => `offer/${host}`;
@@ -122,19 +122,42 @@ export function renewLease({ m, lease, terms, payer, periods = 1n }) {
 /** The write that removes an ended lease. */
 export const removeLease = (lease) => ({ key: lease.key, oldValue: lease.text });
 
-/** Fewer blocks than this say too little: a hash rate read from `n` blocks is off by about 1 in the square root of `n`. */
+/** Fewer blocks than this say too little to call a promise kept. */
 export const ENOUGH_BLOCKS = 30;
 
 /**
- * What the chain at `path` got, whoever mined it: `{ rate, blocks, last }`,
- * hashes a second over its blocks since `since` (ms; the last day), at most
- * `max` of them, and the newest one's timestamp. `reader` is of a node that
- * serves the chain. `rate` is undefined under ENOUGH_BLOCKS blocks.
+ * What the chain at `path` run from `genesis` got, whoever mined it, over its
+ * blocks since `since` (ms; the last day), at most `max` of them: `{ rate,
+ * blocks, last, started, warming }`. `rate` is hashes a second up to now, not
+ * to the newest block, so a chain nobody mines any more falls behind;
+ * `blocks` is how many it counts, `last` the newest one's timestamp,
+ * `started` the genesis's (undefined when the node no longer holds it).
+ *
+ * A new chain's difficulty starts at next to nothing and climbs under 1% a
+ * block, so its first few thousand blocks come as fast as they can be sent,
+ * proving little work. One started since `since` is `warming` while its
+ * blocks still come over four times as fast as its spec says, or are fewer
+ * than ENOUGH_BLOCKS. An older one has no such excuse. `reader` is of a node
+ * that serves the chain.
  */
-export async function deliveredHashrate(reader, path, { since = Date.now() - 86_400_000, now = Date.now(), max = 500 } = {}) {
-  const blocks = await reader.recentBlocks(path, { since, max });
-  const last = blocks.length ? Math.max(...blocks.map((b) => b.timestamp)) : undefined;
-  if (blocks.length < ENOUGH_BLOCKS) return { blocks: blocks.length, last };
-  // To now, not to the newest block: a chain nobody mines any more falls behind. From the oldest read.
-  return { rate: creditedHashrate(blocks, { to: now }).totalRate, blocks: blocks.length, last };
+export async function deliveredHashrate(reader, path, { genesis, since = Date.now() - 86_400_000, now = Date.now(), max = 500 }) {
+  const [read, started] = await Promise.all([reader.recentBlocks(path, { since, max }), reader.timestamp(genesis).catch(() => undefined)]);
+  const last = read.length ? Math.max(...read.map((b) => b.timestamp)) : undefined, young = started > since;
+  // From `since` when the read reaches back that far; else from the oldest block, whose own work came before it.
+  const whole = !young && read.complete === true, blocks = Math.max(0, whole ? read.length : read.length - 1);
+  const warming = young && (blocks < ENOUGH_BLOCKS || 4 * (last - read.at(-1).timestamp) < blocks * Number((await reader.spec(path)).targetBlockTime));
+  return { rate: whole || blocks ? creditedHashrate(read, { from: whole ? since : undefined, to: now }).totalRate : undefined, blocks, last, started, warming };
+}
+
+/**
+ * What `got` (`deliveredHashrate`) says of a promise of `promised` hashes a
+ * second: `warming`, `short`, `few` (too few blocks to tell) or `kept`.
+ * Blocks come at random, a count of `n` off by about the square root of `n`:
+ * `short` is less than bad luck explains, about one time in forty at most.
+ */
+export function promiseState({ rate, blocks, warming }, promised) {
+  if (warming) return "warming";
+  if (rate === undefined) return "few";
+  const most = blocks ? Number(rate) * (1 + 2 / Math.sqrt(blocks) + 2 / blocks) : 0;
+  return most < Number(promised) ? "short" : blocks < ENOUGH_BLOCKS ? "few" : "kept";
 }

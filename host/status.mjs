@@ -1,7 +1,7 @@
 // What the seller reports each pass and `hearth status` prints once: both
 // keys' balances, the chains it is paid to run, and the storage its sponsor
 // has pinned against its budget (its `/terms`).
-import { deliveredHashrate } from "../client/leases.mjs";
+import { deliveredHashrate, promiseState } from "../client/leases.mjs";
 import { formatRate } from "../client/mining.mjs";
 import { formatBytes } from "./hearth.mjs";
 
@@ -16,10 +16,11 @@ export const paidChains = (m, self) => new Map(m.leases.filter((l) => l.host ===
 export async function promiseLines({ n, m, self }) {
   const lines = [];
   for (const l of m.leases.filter((x) => x.host === self && x.live)) {
-    const got = await deliveredHashrate(n, l.path).catch((e) => ({ error: e.message }));
+    const got = await deliveredHashrate(n, l.path, { genesis: l.genesis }).catch((e) => ({ error: e.message }));
+    const state = got.error ? undefined : promiseState(got, l.hashrate);
     lines.push(`${l.path}: promised ${formatRate(l.hashrate)}, ` + (got.error ? `not read (${got.error})`
-      : got.rate === undefined ? `${got.blocks} blocks in the last day, too few to tell`
-      : `got ${formatRate(got.rate)}${got.rate < l.hashrate ? ": SHORT of the promise, and its buyer sees it" : ""}`));
+      : got.rate === undefined ? "no blocks to tell by yet"
+      : `got ${formatRate(got.rate)}${{ short: ": SHORT of the promise, and its buyer sees it", warming: ", still warming up: its difficulty is catching up", few: `, from ${got.blocks} blocks: too few to tell`, kept: "" }[state]}`));
   }
   return lines;
 }

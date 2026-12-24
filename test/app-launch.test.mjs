@@ -1,136 +1,79 @@
-// The web app's launch transaction (app/launch.mjs) is one the v3.1 market's
-// policy (chain/policy-v31.wasm, the module the market runs) accepts, at one
-// host or several, and is judged owed from the block it lands in.
+// The web app's launch transaction (app/launch.mjs) is one the v4 market's
+// policy (chain/policy-v4.wasm, the module a market runs) accepts, at one
+// host or several, and never pays twice or on terms the buyer was not shown.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as sdk from "../vendor/lattice-sdk.js";
 import { context, validate } from "../policy/test/host.mjs";
-import { chosenTerms, heldCheck, launchAttempt, launchBody, launchCheck, offersFor } from "../app/launch.mjs";
-import { formatOffer, parseOffer, parseOrderKey } from "../client/records.mjs";
-import { judge } from "../client/verdict.mjs";
+import { LANDING, launchAttempt, launchBody, launchCheck, offersFor, standing } from "../app/launch.mjs";
+import { formatLease, formatTerms, leaseKey, parseLease, parseTerms } from "../client/leases.mjs";
 import { mint } from "./minted.mjs";
 
-const market = new WebAssembly.Module(readFileSync(new URL("../chain/policy-v31.wasm", import.meta.url)));
-const PATH = ["Nexus", "testnet", "hearth"];
-const key = (n) => sdk.accountFromPrivateKey(new Uint8Array(32).fill(n)).address;
-const BUYER = key(1), HOST_A = key(2), HOST_B = key(3);
-const terms = (price, under = ["Nexus", "Nexus/testnet"]) => formatOffer({ hashrate: 1000n, price, period: 1440n, throughput: 200000n, storage: 1000000n, blocks: HOST_A, under });
-const APP = "Nexus/testnet/my-app";
-const VALUE = "{}";
+const policy = new WebAssembly.Module(readFileSync(new URL("../chain/policy-v4.wasm", import.meta.url)));
+const MARKET = "Nexus/testnet/hearth", APP = "Nexus/testnet/my-app", AT = 100n;
+const who = (n) => sdk.accountFromPrivateKey(new Uint8Array(32).fill(n)).address;
+const BUYER = who(1), HOST_A = who(2), HOST_B = who(3), OTHER = who(4);
+const terms = (price, more = {}) => formatTerms({ price, period: 1440n, throughput: 200000n, storage: 1000000n, hashrate: 1000n, sells: "new", under: ["Nexus", "Nexus/testnet"], ...more });
+const G = mint(APP), A = { host: HOST_A, terms: terms(10n) }, B = { host: HOST_B, terms: terms(20n) };
+const lease = (o = {}) => { const l = { host: HOST_A, path: APP, genesis: G.cid, until: 500n, buyer: BUYER, hashrate: 1000n, ...o }; return { ...l, key: leaseKey(l.host, l.path), text: formatLease(l), live: l.until > AT + 1n }; };
+const market = ({ leases = [], offers = [A, B], height = AT } = {}) => ({ height, leases, offers: new Map(offers.map((o) => [o.host, o.terms])) });
+const launch = (chosen, o = {}) => launchBody(sdk, { m: market(), chosen, payer: BUYER, nonce: 4n, path: APP, value: G.value, periods: 7n, chainPath: MARKET.split("/"), fee: 1n, ...o });
+const accepted = ({ body }, height = AT + 1n) => validate(context(sdk.encodeTransactionBody(body).bytes, { path: MARKET.split("/"), height }), policy);
 
-const launch = (chosen, path = APP) => launchBody({ chosen, payer: BUYER, nonce: 4n, path, value: VALUE, periods: 7n, chainPath: PATH, fee: 1n });
-const accepted = ({ body }) => validate(context(sdk.encodeTransactionBody(body).bytes, { path: PATH, height: 100n }), market);
-
-test("the market accepts a launch at one host", () => {
-  const launched = launch([{ host: HOST_A, id: "a1", terms: terms(10n) }]);
-  assert.ok(accepted(launched));
-  assert.equal(launched.paid, 10n * 7n, "the offer's price for each period, the ordered chain alone");
-  assert.deepEqual(parseOrderKey(launched.keys[0]), { host: HOST_A, id: "a1", payer: BUYER, n: 4n, paid: launched.paid, path: APP });
-});
-
-test("the market accepts a launch at two hosts in one transaction, whichever order they were picked in", () => {
-  const a = { host: HOST_A, id: "a1", terms: terms(10n) }, b = { host: HOST_B, id: "b1", terms: terms(20n) };
-  for (const chosen of [[a, b], [b, a]]) {
-    const launched = launch(chosen);
-    assert.ok(accepted(launched));
-    assert.equal(launched.keys.length, 2);
-    assert.deepEqual(launched.body.accountActions.slice(1).map((x) => [x.owner, x.delta]).sort(), [[HOST_A, 70n], [HOST_B, 140n]].sort());
+test("the market accepts a launch at one host, or two in one transaction whichever was picked first, landing now or late", () => {
+  for (const chosen of [[A], [A, B], [B, A]]) {
+    const sent = launch(chosen);
+    assert.ok(accepted(sent)); assert.ok(accepted(sent, AT + 500n));
+    assert.deepEqual(sent.body.accountActions.slice(1).map((x) => [x.owner, x.delta]).sort(), chosen.map((c) => [c.host, c === A ? 70n : 140n]).sort());
+    assert.deepEqual(sent.keys, chosen.map((c) => leaseKey(c.host, APP)).sort());
+    const written = parseLease(sent.body.actions.find((a) => a.key === sent.keys[0]).newValue);
+    assert.deepEqual(written, { genesis: G.cid, until: AT + 1n + 7n * 1440n, buyer: BUYER, hashrate: 1000n }, "the promise is the one shown");
+    assert.equal(sent.until, written.until);
   }
+  assert.throws(() => launch([A, A]), /each host once/);
 });
 
-test("the market refuses a launch whose payment is short of what its key says", () => {
-  const { body } = launch([{ host: HOST_A, id: "a1", terms: terms(10n) }]);
-  body.accountActions[1].delta -= 1n;
-  body.accountActions[0].delta += 1n;
-  assert.ok(!validate(context(sdk.encodeTransactionBody(body).bytes, { path: PATH, height: 100n }), market));
+test("the market refuses a launch whose payment is short", () => {
+  const { body } = launch([A]);
+  body.accountActions[1].delta -= 1n; body.accountActions[0].delta += 1n;
+  assert.ok(!accepted({ body }));
 });
 
-test("the market refuses a launch under a parent the offer does not sell under", () => {
-  assert.ok(!accepted(launch([{ host: HOST_A, id: "a1", terms: terms(10n, ["Nexus"]) }])), "Nexus/testnet is not listed");
-  assert.ok(accepted(launch([{ host: HOST_A, id: "a1", terms: terms(10n, ["Nexus"]) }], "Nexus/my-app")));
-  assert.ok(!accepted(launch([{ host: HOST_A, id: "a1", terms: terms(10n) }], "Nexus/testnet/my-app/deeper")), "a grandchild");
-});
-
-test("the buyer is shown only offers selling under its chain's parent that take its spec, cheapest a market block first", () => {
-  const offer = (price, period, more = {}) => ({ ...parseOffer(terms(price)), period, ...more });
-  const all = new Map([
-    [`${HOST_A}/cheap`, offer(10n, 100n)],
-    [`${HOST_A}/dear`, offer(10n, 10n)],
-    [`${HOST_B}/elsewhere`, offer(1n, 100n, { under: ["Nexus"] })],
-    [`${HOST_B}/slow`, offer(1n, 100n, { throughput: 666n })],
-    [`${HOST_B}/small`, offer(1n, 100n, { storage: 9999n })],
-  ]);
+test("the buyer is shown only hosts that would take its chain, cheapest a market block first", () => {
+  const all = new Map([[HOST_A, terms(10n)], [HOST_B, terms(10n, { period: 10n })], [OTHER, terms(1n, { under: ["Nexus"] })],
+    ["full", terms(1n, { sells: "renewals" })], ["slow", terms(1n, { throughput: 666n })], ["small", terms(1n, { storage: 9999n })], ["fits", terms(1n, { throughput: 667n, storage: 10000n })]].map(([h, t]) => [h, parseTerms(t)]));
   const spec = { maxBlockSize: 20000, targetBlockTime: 30000, maxStateGrowth: 10000 };  // 666.67 bytes a second
-  assert.deepEqual(offersFor({ terms: all, parent: "Nexus/testnet", spec }).map((x) => [x.id, x.price]), [["cheap", 10n], ["dear", 10n]]);
-  assert.deepEqual(offersFor({ terms: all, parent: "Nexus", spec }).map((x) => x.id), ["elsewhere", "cheap", "dear"]);
-  assert.deepEqual(offersFor({ terms: new Map([["h/x", offer(1n, 1n, { throughput: 667n, storage: 10000n })]]), parent: "Nexus/testnet", spec }).map((x) => x.id), ["x"], "limits are inclusive, compared without rounding");
+  assert.deepEqual(offersFor({ terms: all, parent: "Nexus/testnet", spec }).map((x) => x.host), ["fits", HOST_A, HOST_B]);
+  assert.equal(offersFor({ terms: all, parent: "Nexus", spec })[0].price, 1n);
 });
 
-test("a launch takes one offer per host", () => {
-  assert.throws(() => launch([{ host: HOST_A, id: "a1", terms: terms(10n) }, { host: HOST_A, id: "a2", terms: terms(9n) }]), /one offer per host/);
-});
-
-const K = `${HOST_A}/a1`;
-const check = ({ offers = new Map([[K, terms(10n)]]), orders = [] } = {}) =>
-  launchCheck({ chosen: [{ host: HOST_A, id: "a1", terms: terms(10n) }], offers, orders, payer: BUYER, path: APP });
-
-test("a launch pays only the terms the buyer saw, while the offer stands", () => {
+test("a launch pays only the terms the buyer saw, for a path nobody leases", () => {
+  const check = (o) => launchCheck({ m: market(o), chosen: [A], payer: BUYER, path: APP });
   assert.doesNotThrow(() => check());
-  assert.throws(() => check({ offers: new Map([[K, terms(11n)]]) }), /changed its terms/);
-  assert.throws(() => check({ offers: new Map() }), /has closed/);
-});
-
-test("a launch refuses to pay again once the buyer's order for that path at that host has landed", () => {
-  const landed = { host: HOST_A, path: APP, payer: BUYER, value: VALUE };
-  assert.throws(() => check({ orders: [landed] }), /already paid for Nexus\/testnet\/my-app/);
-  // Someone else's order, another path, or a renewal is not this buyer's launch.
-  assert.doesNotThrow(() => check({ orders: [{ ...landed, payer: HOST_B }, { ...landed, path: "Nexus/testnet/other" }, { ...landed, value: "renew" }] }));
+  assert.throws(() => check({ offers: [{ ...A, terms: terms(10n, { hashrate: 999n }) }] }), /changed its terms/, "the same price, a lower promise");
+  assert.throws(() => check({ offers: [] }), /has closed its offer/);
+  assert.throws(() => check({ leases: [lease()] }), /already paid for Nexus\/testnet\/my-app/);
+  assert.throws(() => check({ leases: [lease({ host: HOST_B, buyer: OTHER })] }), /Someone else leases/, "at any host");
+  assert.doesNotThrow(() => check({ leases: [lease({ until: 50n, buyer: OTHER }), lease({ path: "Nexus/testnet/other" })] }), "an ended lease, another path");
 });
 
 test("a payment landing between an attempt's reads is never paid again with a fresh nonce", async () => {
   // A node whose first transaction lands right after the attempt's first
-  // read: before it, nonce 4 and no order; after, nonce 5 and the order.
-  const landed = { host: HOST_A, path: APP, payer: BUYER, value: VALUE };
+  // read: before it, nonce 4 and no lease; after, nonce 5 and the lease.
   let reads = 0;
-  const state = () => (reads++ === 0 ? { nonce: 4n, orders: [] } : { nonce: 5n, orders: [landed] });
-  const reader = {
-    async account() { return { nonce: state().nonce }; },
-    async market() { return { offers: new Map([[K, terms(10n)]]), orders: state().orders }; },
-  };
-  const attempt = () => launchAttempt({ reader, market: PATH.join("/"), chosen: [{ host: HOST_A, id: "a1", terms: terms(10n) }], payer: BUYER, path: APP, value: VALUE, periods: 7n, chainPath: PATH, fee: async () => 1n });
-  let signed;
-  try { signed = await attempt(); } catch (e) { assert.match(e.message, /already paid/); }
-  assert.ok(signed === undefined || signed.body.nonce === 4n, "never a fresh nonce");
+  const state = () => (reads++ === 0 ? { nonce: 4n, leases: [] } : { nonce: 5n, leases: [lease()] });
+  const attempt = launchAttempt(sdk, { reader: { account: async () => ({ nonce: state().nonce }) }, read: async () => market({ leases: state().leases }), market: MARKET, chosen: [A], payer: BUYER, path: APP, value: G.value, periods: 7n, fee: async () => 1n });
+  await assert.rejects(attempt, /already paid/);
 });
 
-test("a launch that lands is owed from that block for the periods it paid", () => {
-  const { value } = mint(APP);
-  const t = terms(10n);
-  const { keys } = launchBody({ chosen: [{ host: HOST_A, id: "a1", terms: t }], payer: BUYER, nonce: 4n, path: APP, value, periods: 3n, chainPath: PATH, fee: 1n });
-  const order = { key: keys[0], ...parseOrderKey(keys[0]), value, landed: 50n, terms: t };
-  const [verdict] = judge({ sdk, height: 60n, orders: [order], market: PATH.join("/") }).values();
-  assert.equal(verdict.kind, "owed");
-  assert.equal(verdict.from, 50n);
-  assert.equal(verdict.until, 50n + 3n * 1440n);
-});
-
-test("a launch signs exactly the offer text the buyer was shown, or stops", () => {
-  const shownText = terms(10n), k = `${HOST_A}/a1`;
-  const offers = [{ k, host: HOST_A, id: "a1" }];
-  const shown = new Map([[k, shownText]]);
-  assert.deepEqual(chosenTerms({ offers, shown, now: new Map([[k, shownText]]) }), [{ host: HOST_A, id: "a1", terms: shownText }]);
-  // The same period and price, another hash rate or reward address: still new terms.
-  const other = formatOffer({ ...parseOffer(shownText), hashrate: 999n, blocks: HOST_B });
-  assert.throws(() => chosenTerms({ offers, shown, now: new Map([[k, other]]) }), /has new terms/);
-  assert.throws(() => chosenTerms({ offers, shown, now: new Map() }), /has closed/);
-});
-
-test("a launch stops before paying a host whose offer holds the path for another genesis still paid for", () => {
-  const holder = { key: "k", host: HOST_A, id: "a1", path: APP, payer: HOST_B };
-  const chosen = [{ host: HOST_A, id: "a1" }];
-  const owed = (active) => new Map([["k", { kind: "owed", active, until: 500n }]]);
-  assert.throws(() => heldCheck({ chosen, orders: [holder], verdicts: owed(true), path: APP }), /hosts another genesis of Nexus\/testnet\/my-app until market block 500/);
-  assert.doesNotThrow(() => heldCheck({ chosen, orders: [holder], verdicts: owed(false), path: APP }), "its paid time ended");
-  assert.doesNotThrow(() => heldCheck({ chosen: [{ host: HOST_B, id: "a1" }], orders: [holder], verdicts: owed(true), path: APP }), "another host");
+test("a launch is told apart from the one that beat it, the one that ended, and the one that never landed", () => {
+  const sent = { key: leaseKey(HOST_A, APP), genesis: G.cid, until: 500n, height: AT };
+  const now = (leases, height = AT + 2n) => standing(market({ leases, height }), sent);
+  assert.equal(now([]), "paying");
+  assert.equal(now([lease()]), "paid");
+  assert.equal(now([lease({ genesis: mint(APP, { timestamp: 1_800_000_001_000 }).cid, buyer: OTHER })]), "taken");
+  assert.equal(now([], AT + LANDING + 1n), "lost");
+  assert.equal(now([lease({ until: 90n })]), "ended"); assert.equal(now([], 500n), "ended");
+  assert.equal(now([lease({ genesis: mint(APP, { timestamp: 1_800_000_001_000 }).cid, until: 900n, buyer: OTHER })], 600n), "ended", "leased anew after");
 });

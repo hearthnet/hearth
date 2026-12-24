@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as sdk from "../vendor/lattice-sdk.js";
-import { ENOUGH_BLOCKS, LEASE_POLICY, deliveredHashrate, formatLease, formatTerms, genesisKey, leaseKey, parseLease, parseTerms, renewLease, startLease } from "../client/leases.mjs";
+import { LEASE_POLICY, deliveredHashrate, promiseState, formatLease, formatTerms, genesisKey, leaseKey, parseLease, parseTerms, renewLease, startLease } from "../client/leases.mjs";
 import { moduleCID } from "../client/records.mjs";
 import { launchPins } from "../host/launch.mjs";
 import { genesisFiles, hostState, leasePass, SETTLED } from "../host/leases.mjs";
@@ -155,12 +155,29 @@ test("`hearth stop` closes the offer past the seller's own waiting write: sent a
   assert.deepEqual(fees, [1, 2, 3]); assert.ok(done.closed && done.landed); assert.equal(done.paid.size, 0);
 });
 
-test("what a chain got counts every miner's blocks, up to now, and says nothing from too few", async () => {
-  const now = 1_000_000_000, work = 1000n, target = (1n << 256n) / work - 1n;
-  const chain = (n, end = now) => Array.from({ length: n }, (_, i) => ({ target, rewardRecipient: i % 2 ? ANN : BOB, timestamp: end - i * 1000 }));
-  const got = (blocks) => deliveredHashrate({ recentBlocks: async (path, { since, max }) => { assert.deepEqual([path, since], [PATH, 5]); return blocks.slice(0, max); } }, PATH, { since: 5, now });
-  assert.deepEqual(await got(chain(101)), { rate: 1000n, blocks: 101, last: now }, "a block of 1,000 hashes each second, by two miners");
-  assert.equal((await got(chain(101, now - 100_000))).rate, 500n, "no block for as long again: half");
-  assert.deepEqual(await got(chain(ENOUGH_BLOCKS - 1)), { blocks: ENOUGH_BLOCKS - 1, last: now });
-  assert.deepEqual(await got([]), { blocks: 0, last: undefined });
+/** What a reader makes of `blocks`, newest first, of a chain that started `age` ms ago; `complete` says they reach back a day. */
+const NOW = 1_000_000_000, DAY = 86_400_000, targetFor = (work) => (1n << 256n) / work - 1n;
+const got = (blocks, { complete = false, age = 9 * DAY } = {}) => deliveredHashrate({ recentBlocks: async () => Object.assign([...blocks], { complete }), spec: async () => ({ targetBlockTime: 1000n }), timestamp: async (cid) => { assert.equal(cid, G1.cid); return NOW - age; } }, PATH, { genesis: G1.cid, since: NOW - DAY, now: NOW });
+const chain = (n, { end = NOW, every = 1000, work = () => 1000n } = {}) => Array.from({ length: n }, (_, i) => ({ target: targetFor(work(i)), rewardRecipient: i % 2 ? ANN : BOB, timestamp: end - i * every }));
+
+test("what a chain got counts every miner's blocks, up to now", async () => {
+  assert.deepEqual(await got(chain(101)), { rate: 1000n, blocks: 100, last: NOW, started: NOW - 9 * DAY, warming: false }, "a block of 1,000 hashes each second, by two miners");
+  assert.equal((await got(chain(101, { end: NOW - 100_000 }))).rate, 500n, "no block for as long again: half");
+  assert.equal((await got(chain(48, { every: 1_800_000 }), { complete: true })).rate, 48_000n * 1000n / BigInt(DAY), "a slow chain, over the whole day");
+});
+
+test("a promise is short only past bad luck, and kept only from enough blocks", async () => {
+  const says = async (blocks, promised, o) => promiseState(await got(blocks, o), promised);
+  assert.equal(await says(chain(201), 1000n), "kept"); assert.equal(await says(chain(201), 1100n), "kept", "a tenth under, over 200 blocks, is chance");
+  assert.equal(await says(chain(201), 1300n), "short");
+  assert.equal(await says(chain(11), 1500n), "few"); assert.equal(await says(chain(11), 5000n), "short", "ten blocks tell a fifth from the whole");
+  assert.equal(await says([], 1n, { complete: true }), "short", "not one block all day");
+  assert.equal(await says(chain(20, { end: NOW - DAY / 2 }), 1000n), "short", "nobody mines it since noon");
+});
+
+test("a new chain is warming up while its blocks outrun its block time, for a day at most", async () => {
+  const says = async (n, every, age) => promiseState(await got(chain(n, { every }), { age, complete: true }), 1_000_000n);
+  assert.equal(await says(201, 100, DAY / 2), "warming", "ten times too fast"); assert.equal(await says(201, 100, 2 * DAY), "short", "an old chain has no excuse");
+  assert.equal(await says(201, 500, DAY / 2), "short", "near enough its pace to be measured");
+  assert.equal(await says(20, 1000, DAY / 2), "warming"); assert.equal(await says(1, 1000, 5000), "warming", "a genesis alone");
 });

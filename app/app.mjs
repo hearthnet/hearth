@@ -1,26 +1,30 @@
 // Hearth: launch a Lattice chain without running a node.
 //
 // Everything is read from the market chain through any node that hosts it,
-// verified by CID (client/market.mjs), and judged with the same module the
-// hosts use (client/verdict.mjs). The account is a key kept in this
-// browser; it signs every write. The buyer configures its chain and this
-// page mints the chain's genesis (app/genesis.mjs); the order carries it to
-// each host. Coin is bought from sellers on the market chain with
+// verified by CID (client/market.mjs): its state says which host is paid to
+// run which chain, until when, at what promised hash rate
+// (client/leases.mjs). Each promise is checked against the chain's own
+// blocks. The account is a key kept in this browser; it signs every write.
+// The buyer configures its chain and this page mints the chain's genesis
+// (app/genesis.mjs); the lease carries it to each host. Coin is bought from sellers on the market chain with
 // parent-chain coin, through Lattice's own exchange: the seller's deposit,
 // the buyer's receipt on the parent, the buyer's withdrawal.
 import * as sdk from "../vendor/lattice-sdk.js";
 import { loadGenesis } from "../vendor/lattice-genesis.js";
-import { TESTNET_MARKET, marketMismatch, reader } from "../client/market.mjs";
+import { TESTNET_MARKET, reader } from "../client/market.mjs";
 import { chainReaders, declaredNodes } from "../client/chains.mjs";
-import { holderOf, judge } from "../client/verdict.mjs";
-import { isRenewal, parseOffer, parseOrderKey, moduleCID, isAddress, burnAddress, pathFromNexus, sellsUnder, overLimits } from "../client/records.mjs";
+import { deliveredHashrate, leaseMarket, leaseMismatch, parseTerms, promiseState, renewLease } from "../client/leases.mjs";
+import { moduleCID, isAddress, burnAddress, parentOf, pathFromNexus } from "../client/records.mjs";
+import { volumeLoader } from "../client/state.mjs";
 import { snippet } from "./snippet.mjs";
 import { uniqueNodes, nodesNow, chooseAnchor, disagreeMessage, blocksTime, CHECKPOINT_AFTER, WALK } from "./anchor.mjs";
-import { chosenTerms, heldCheck, launchAttempt, offersFor } from "./launch.mjs";
+import { launchAttempt, launchCheck, offersFor, standing } from "./launch.mjs";
+import { STATES, recordOf } from "./record.mjs";
+import { patientFetch } from "./patient.mjs";
 import { chainSpec, mintGenesis, BLOCK_REWARD } from "./genesis.mjs";
 import { once } from "./once.mjs";
-import { creditedHashrate, formatRate } from "../client/mining.mjs";
-import { renewWrite, recordsBody, receiptBody, withdrawalBody, depositBody, submit, keyFileJSON } from "../client/tx.mjs";
+import { formatRate } from "../client/mining.mjs";
+import { recordsBody, receiptBody, withdrawalBody, depositBody, submit, keyFileJSON } from "../client/tx.mjs";
 
 // The browser SDK a buyer's page loads: this repository's vendored copy
 // (vendor/lattice-browser.js) at a release tag. null until a tag holds it;
@@ -32,10 +36,9 @@ const DOCS = "https://hearthnet.github.io/";
 // ---- configuration: ?node=&entry=&market=&genesis=&sponsor= override the defaults ----
 const params = new URLSearchParams(location.search);
 // The markets this page knows, by path, and each one's genesis, so a node
-// serving another chain at that path is never read as the market. Testnet's
-// (client/market.mjs) is the default; mainnet's (chain/market.json) runs the
-// same v3.1 policy since its relaunch, and this page reads only offers as
-// client/records.mjs reads them. ?market= with ?genesis= reads another.
+// serving another chain at that path is never read as the market. Both still
+// run the v3.1 policy, which this page refuses (`leaseMismatch`): until a v4
+// market opens, ?market= with ?genesis= names one of your own.
 const MARKETS = {
   [TESTNET_MARKET.path]: TESTNET_MARKET.genesis,
   "Nexus/hearth": "bafyreia5zkaivo2x3d3do5mbpbpupnwzccrfhawecudvpbywenuv2l5d4q",
@@ -73,14 +76,16 @@ async function findNode() {
   try { return await fastest(hosts.filter((h) => h.declaresSubmit)); } catch { return cfg.entry; }
 }
 if (!cfg.node) cfg.node = await findNode();
-const r = reader(sdk, cfg.node);
+/** Every read of a chain goes through this: public nodes limit how fast a browser may ask. */
+const fetchImpl = patientFetch();
+const r = reader(sdk, cfg.node, { fetchImpl });
 
 /**
  * Readers of the chain above an ordered one, which the market's node may
  * not host (client/chains.mjs): the app's node when it serves the chain,
  * else the fastest node the entry lists for it.
  */
-const { readerOf } = chainReaders(sdk, r, { entry: cfg.entry });
+const { readerOf } = chainReaders(sdk, r, { entry: cfg.entry, fetchImpl });
 
 /**
  * The nodes serving `chainPath` from `genesis`, those taking transactions
@@ -156,63 +161,68 @@ function renderChip() {
   chip.innerHTML = `<span><b>${balances.market ? fmt(balances.market.balance) : "…"}</b> ${coinName}</span><span><b>${balances.parent ? fmt(balances.parent.balance) : "…"}</b> ${esc(parentCoin)}</span>`;
 }
 
-// ---- the market, judged ----
-let market = null, verdicts = new Map(), loading = null, policyRuns = false;
+// ---- the market ----
+let market = null, loading = null, policyRuns = false;
 async function loadMarket(force = false) {
   if (!force && market && Date.now() - market.at < 15_000) return market;
   loading ??= (async () => {
-    // This page reads only v3.1 offers and orders: on any other market it would judge every order void.
+    // Another policy's records would read as no offers and no leases.
     if (!policyRuns) {
-      const wrong = marketMismatch(await r.spec(cfg.market), cfg.market);
+      const wrong = leaseMismatch(await r.spec(cfg.market), cfg.market);
       if (wrong) throw new Error(wrong);
       policyRuns = true;   // kept only once read and right: a failed read is tried again
     }
-    const m = await r.market(cfg.market);
+    const m = await leaseMarket(sdk, r, cfg.market);
     m.at = Date.now();
-    // Each offer's terms now: what an order placed now asserts and pays at.
-    m.terms = new Map([...m.offers].map(([k, t]) => [k, parseOffer(t)]).filter(([, o]) => o));
-    verdicts = judge({ sdk, height: m.height, orders: m.orders, market: cfg.market });
+    // Each host's terms now: what a lease started now asserts and pays at.
+    m.terms = new Map([...m.offers].map(([host, text]) => [host, parseTerms(text)]).filter(([, t]) => t));
     market = m;
     return m;
   })().finally(() => { loading = null; });
   return loading;
 }
-/** Orders that launch a chain (not renewals). */
-const launches = (m) => m.orders.filter((o) => !isRenewal(o.value));
-/** Owed orders still paid for, at `host` (any host when undefined), one per path. */
-const owedNow = (m, host) => [...new Map(launches(m).filter((o) => (host === undefined || o.host === host) && verdicts.get(o.key)?.kind === "owed" && verdicts.get(o.key).active).map((o) => [o.path, o])).values()];
+/** The chains `host` is paid to run now. */
+const hostedBy = (m, host) => m.leases.filter((l) => l.host === host && l.live);
 
+// ---- promised, and got ----
 /** Checks' answers, kept for five minutes (app/once.mjs). */
 const checkOnce = once();
+/** The most blocks read of one chain, and chains read of one host, unasked. */
+const MAX_BLOCKS = 200, MAX_CHAINS = 3;
 
-/**
- * The hash rate `blocks` (an offer's reward address) is credited with on
- * `chainPath` (genesis `genesis`) over the last day, at most 200 blocks, read
- * by CID from a node serving that genesis: `{ rate }`, or `{ reason }`.
- */
-const DAY = 86_400_000;
-const creditedOn = (chainPath, genesis, blocks) => checkOnce(`credited ${chainPath} ${genesis} ${blocks}`, async () => {
-  const [node] = await nodesFor(chainPath, genesis);
-  if (!node) return { reason: "no node serves it" };
-  const since = Date.now() - DAY, max = 200;
-  const read = await reader(sdk, node).recentBlocks(chainPath, { since, max });
-  if (!read.length) return { reason: "no blocks in the last day" };
-  const c = creditedHashrate(read, read.complete ? { from: since, to: Date.now() } : {});
-  return { rate: c.rate.get(blocks) ?? 0n };
-});
-/**
- * What a host delivers: the lowest hash rate its offer's `blocks` address is
- * credited with over up to three chains it is paid to host now. `{ rate,
- * chains }`, or `{ reason }` when no chain could be read.
- */
-async function delivered(m, host, offer) {
-  const owed = owedNow(m, host).slice(0, 3);
-  if (!owed.length) return { reason: "No chain of its to measure yet" };
-  const read = (await Promise.all(owed.map((o) => creditedOn(o.path, verdicts.get(o.key).genesis, offer.blocks).catch(() => ({ reason: "unreadable" }))))).filter((x) => x.rate !== undefined);
-  if (!read.length) return { reason: "Its chains could not be read" };
-  return { rate: read.reduce((lo, x) => (x.rate < lo ? x.rate : lo), read[0].rate), chains: read.length };
+const readers = new Map();
+const readerAt = (node) => { if (!readers.has(node)) readers.set(node, reader(sdk, node, { fetchImpl })); return readers.get(node); };
+/** The spec in a chain's genesis, read by its CID from a node serving it. */
+async function specAt(node, cid) {
+  const { volumes } = readerAt(node), volume = await volumes.get(cid), block = sdk.decodeCanonicalBlock(volume.rootBytes());
+  return (await volumeLoader(volumes, sdk.decodeDagCbor)(block.specCID, volume)).node;
 }
-const deliveredText = (d) => (d.rate === undefined ? d.reason : `${formatRate(d.rate)} (lowest of ${d.chains} chain${d.chains > 1 ? "s" : ""}, last day)`);
+/** What the chain at `path` from `genesis` got in the last day, whoever mined it, and when it started. Throws UNSERVED, which is not kept, when no node serves it. */
+const UNSERVED = new Error("no node serves it");
+const chainGot = (path, genesis) => checkOnce(`got ${path} ${genesis}`, async () => {
+  const [node] = await nodesFor(path, genesis);
+  if (!node) throw UNSERVED;
+  return deliveredHashrate(readerAt(node), path, { genesis, max: MAX_BLOCKS });
+});
+/** A lease's chain against its promise: `{ state, rate, last, started }` (app/record.mjs, `STATES`). */
+async function check(m, lease) {
+  try {
+    const got = await chainGot(lease.path, lease.genesis);
+    return { ...got, state: promiseState(got, lease.hashrate) };
+  } catch (e) {
+    // The host takes a genesis off the market once its chain runs.
+    if (e === UNSERVED) return m.genesis(lease.host, lease.genesis).then((left) => ({ state: left === undefined ? "unserved" : "starting" }), () => ({ state: "unread" }));
+    console.error(e);
+    return { state: "unread" };
+  }
+}
+/** The chains of a host's to check unasked: a few of them, picked at random once a visit, so none can be put forward. */
+const lots = new Map();
+const lot = (key) => { if (!lots.has(key)) lots.set(key, Math.random()); return lots.get(key); };
+const sampleOf = (m, host) => hostedBy(m, host).sort((a, b) => lot(a.key) - lot(b.key)).slice(0, MAX_CHAINS);
+const recordFor = async (m, host) => recordOf(await Promise.all(sampleOf(m, host).map((l) => check(m, l))), hostedBy(m, host).length);
+const statePill = (state) => `<span class="pill ${STATES[state].pill}">${STATES[state].label}</span>`;
+const ago = (ms) => { const s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 120 ? `${s} s ago` : s < 7200 ? `${Math.round(s / 60)} min ago` : s < 172_800 ? `${Math.round(s / 3600)} hours ago` : `${Math.round(s / 86_400)} days ago`; };
 
 const fee = async (chain) => BigInt((await r.api("/api/chain/info", chain).catch(() => ({}))).minRelayFee ?? 1);
 
@@ -302,7 +312,7 @@ async function viewLaunch(view, _, current) {
   view.innerHTML = `
   <section>
     <h1>Launch an app</h1>
-    <p class="lead">Name your app, choose who can write, and pay hosts for the time you want. This page makes your chain's first block; the hosts run it and mine it. Then paste the code into your page. <a href="${DOCS}">How it works</a></p>
+    <p class="lead">Name your app, choose who can write, and pay hosts for the time you want. This page makes your chain's first block; the hosts run it and see that it is mined. Then paste the code into your page. <a href="${DOCS}">How it works</a></p>
   </section>
   <section class="stack">
     <h2>1. Your app</h2>
@@ -329,7 +339,7 @@ async function viewLaunch(view, _, current) {
   </section>
   <section class="stack">
     <h2>2. Hosts</h2>
-    <p class="muted small">Two hosts are picked for you when two are open: if one stops, the other keeps your app online. Each is paid separately. Every host mines each chain it hosts with all of its hash rate: what it claims, and what its blocks show. <a href="#/hosts">Compare hosts</a></p>
+    <p class="muted small">Two hosts are picked for you when two are open: if one stops, the other keeps your app online. Each is paid separately, and promises your chain a hash rate, whoever mines it. The record says how the chains it runs now are doing against that. <a href="#/hosts">Compare hosts</a></p>
     <div id="offers"></div>
   </section>
   <section class="stack">
@@ -337,7 +347,7 @@ async function viewLaunch(view, _, current) {
     <div class="row"><div style="width:140px"><label for="periods">Periods</label><input id="periods" type="number" min="1" step="1" value="${esc(d.periods)}"><p class="hint" id="periodHint"></p></div><p class="muted" id="cost" style="margin-top:22px"></p></div>
     <div id="launchNote"></div>
     <div id="pending"></div>
-    <p class="small muted">Your order is judged as soon as it is in a block: owed by the host from then until its paid time runs out, or void, with the reason. When paid time ends, a host may stop hosting your app. Anyone can pay for more time from the app's page.</p>
+    <p class="small muted">Your lease starts as soon as it is in a block. If someone else's payment for the same name lands first, yours is refused and you pay nothing. When paid time ends, a host stops hosting your app and deletes it. Anyone can pay for more time from the app's page.</p>
     <div class="row"><button class="btn primary" id="launch">Launch</button></div>
   </section>`;
 
@@ -358,14 +368,18 @@ async function viewLaunch(view, _, current) {
   /** The cheapest sale that covers `short`: a purchase lands the sale less the withdrawal's fee. */
   const dealFor = (short) => forSale.filter((x) => x.amountDeposited - marketFee >= short && x.demander !== me?.address)
     .sort((a, b) => (a.amountDemanded < b.amountDemanded ? -1 : 1))[0];
-  const saved = store.get("offers", null);
+  const saved = store.get("hosts", null);
   let chosen = Array.isArray(saved) ? saved : [];
   // Hosts are picked for the buyer until they pick themselves (unchecking every host stays unchecked).
   let autoPick = chosen.length === 0;
   let lastError = null;
   // Prices for the configuration as it stands; recomputed as it changes (`priced` is the latest).
   let priced = { offers: [] };
-  const stats = statsByHost();
+  // Hosts whose chains get less than promised, as their records are read: never picked for the buyer.
+  const doubted = new Set();
+  let repicked = 0;
+  const records = new Map();   // read once a visit, not at every key pressed
+  const recordOnce = (host) => { if (!records.has(host)) records.set(host, recordFor(m, host)); return records.get(host); };
 
   const reprice = () => {
     const now = read(), s = draftSpec(now, modules());
@@ -378,32 +392,34 @@ async function viewLaunch(view, _, current) {
     store.set("draft", now);
     $("#customRules").hidden = rules() !== "custom";
     $("#moduleList").textContent = Object.keys(custom).length ? `Modules: ${Object.keys(custom).map(short).join(", ")}` : "";
-    // One offer per host, its cheapest, so each pick is another host.
-    const byHost = new Map();
-    for (const x of priced.offers) if (!byHost.has(x.host)) byHost.set(x.host, x);
-    const shown = [...byHost.values()];
+    const shown = priced.offers;
     const before = chosen.length;
-    chosen = chosen.filter((k) => shown.some((x) => x.k === k));
+    chosen = chosen.filter((h) => shown.some((x) => x.host === h));
     if (before && !chosen.length) autoPick = true;   // what they picked is gone: pick again
-    if (!chosen.length && autoPick) chosen = shown.slice(0, 2).map((x) => x.k);
+    if (!chosen.length && autoPick) chosen = shown.filter((x) => !doubted.has(x.host)).slice(0, 2).map((x) => x.host);
     $("#offers").innerHTML = priced.error ? `<div class="notice bad">${esc(priced.error)}</div>`
       : !priced.spec ? `<p class="muted">Pricing your chain…</p>`
       : shown.length === 0 ? `<div class="empty">No host sells under ${esc(now.parent)} for a chain this size right now. Check back, or see <a href="#/hosts">Hosts</a>.</div>`
-      : `<div class="table-scroll"><table><thead><tr><th></th><th>Host</th><th class="num">Price</th><th>Hash rate</th><th>Record</th></tr></thead><tbody>${shown.map((x) => `<tr data-offer="${esc(x.k)}"><td><input type="checkbox" name="offer" value="${esc(x.k)}" ${chosen.includes(x.k) ? "checked" : ""} aria-label="Choose ${esc(hostName(x.host))}"></td>
+      : `<div class="table-scroll"><table><thead><tr><th></th><th>Host</th><th class="num">Price</th><th>Promises</th><th>Record</th></tr></thead><tbody>${shown.map((x) => `<tr data-host="${esc(x.host)}"><td><input type="checkbox" name="offer" value="${esc(x.host)}" ${chosen.includes(x.host) ? "checked" : ""} aria-label="Choose ${esc(hostName(x.host))}"></td>
             <td class="mono">${esc(hostName(x.host))}</td>
             <td class="num"><b>${fmt(x.price)}</b> <span class="muted small">per ${duration(x.offer.period)}</span></td>
-            <td class="small">claims ${formatRate(x.offer.hashrate)}<br><span class="muted" data-delivered>delivered: …</span></td>
-            <td class="small">${recordLine(stats.get(x.host))}</td></tr>`).join("")}</tbody></table></div>`;
-    for (const x of shown) delivered(m, x.host, x.offer).then((dl) => {
-      const el = document.querySelector(`[data-offer="${CSS.escape(x.k)}"] [data-delivered]`);
-      if (el && current()) el.textContent = `delivered: ${deliveredText(dl)}`;
+            <td class="small">${formatRate(x.offer.hashrate)}</td>
+            <td class="small" data-record><span class="muted">Checking its chains…</span></td></tr>`).join("")}</tbody></table></div>`;
+    for (const x of shown) recordOnce(x.host).then((record) => {
+      if (!current()) return;
+      const el = document.querySelector(`[data-host="${CSS.escape(x.host)}"] [data-record]`);
+      if (el) el.innerHTML = record.bad ? `<span style="color:var(--bad)">${esc(record.text)}</span>` : esc(record.text);
+      if (!record.bad || doubted.has(x.host)) return;
+      doubted.add(x.host);
+      // Picked for the buyer, and doing badly: pick again.
+      if (autoPick && chosen.includes(x.host) && !launchInFlight) { chosen = []; repicked = Date.now(); refresh(); }
     });
     for (const box of document.querySelectorAll("input[name=offer]")) box.onchange = () => {
       autoPick = false; lastError = null;
       chosen = box.checked ? [...chosen, box.value] : chosen.filter((k) => k !== box.value);
-      store.set("offers", chosen); refresh();
+      store.set("hosts", chosen); refresh();
     };
-    const offers = chosen.map((k) => shown.find((x) => x.k === k));
+    const offers = chosen.map((h) => shown.find((x) => x.host === h));
     const periods = BigInt(Math.max(1, Math.floor(Number(now.periods) || 1)));
     const path = now.parent ? `${now.parent}/${now.name}` : now.name;
     const nameOK = sdk.isValidChildDirectory?.(now.name) !== false && /^[a-z0-9][a-z0-9-]{0,39}$/.test(now.name);
@@ -473,6 +489,7 @@ async function viewLaunch(view, _, current) {
 
   $("#launch").onclick = async () => {
     if (launchInFlight || (buying && buying.step !== "done")) return;
+    if (Date.now() - repicked < 1500) return;   // the hosts changed under the pointer: let the buyer see them
     const { offers, path, periods, now, mods, nameOK, cost } = refresh();
     if (!offers.length || !nameOK || !priced.spec) return;
     const spec = priced.spec;
@@ -504,53 +521,32 @@ async function viewLaunch(view, _, current) {
       button.textContent = "Checking the name…";
       const parent = await readerOf(now.parent);
       if (await parent.hasChild(now.parent, now.name)) throw new Error(`${path} is already a chain; pick another name.`);
-      const fresh = await loadMarket(true);
-      if (owedNow(fresh).some((o) => o.path === path && o.payer !== me.address)) throw new Error(`Someone else has paid hosts for ${path}; pick another name.`);
-      heldCheck({ chosen: offers, orders: fresh.orders, verdicts, path, name: hostName });
+      // Each host's terms exactly as the buyer was shown them (`m`, this page's read), and as they stand now.
+      const picked = offers.map((x) => ({ host: x.host, terms: m.offers.get(x.host) }));
+      launchCheck({ m: await loadMarket(true), chosen: picked, payer: me.address, path, name: hostName });
       // The genesis, on the parent's state now.
       button.textContent = "Making your chain…";
       const { buildChildGenesis } = await genesisBuilder();
       const tip = await parent.tip(now.parent);
       const { value } = mintGenesis(buildChildGenesis, { spec, path, premineTo: me.address, modules: mods, parentStateCID: tip.block.postStateCID });
       button.textContent = offers.length > 1 ? "Paying the hosts…" : "Paying the host…";
-      // Each offer exactly as the buyer was shown it (`m`, this page's read), and as it stands now.
-      const picked = chosenTerms({ offers, shown: m.offers, now: fresh.offers, name: hostName });
-      let keys;
+      let sent;
       // One transaction pays every host (app/launch.mjs).
       await send(async () => {
-        const launched = await launchAttempt({ reader: r, market: cfg.market, chosen: picked, payer: me.address, path, value, periods, chainPath: marketPath, fee: () => fee(cfg.market), name: hostName });
-        keys = launched.keys;
-        return launched.body;
+        sent = await launchAttempt(sdk, { reader: r, market: cfg.market, chosen: picked, payer: me.address, path, value, periods, fee: () => fee(cfg.market), name: hostName });
+        return sent.body;
       });
-      const mine = store.get("orders", []);
-      store.set("orders", [...mine.filter((k) => !keys.includes(k)), ...keys]);
+      const genesis = JSON.parse(value).genesis;
+      store.set("leases", [...store.get("leases", []).filter((x) => !sent.keys.includes(x.key)), ...sent.keys.map((key) => ({ key, genesis, until: sent.until, height: sent.height }))]);
       store.set("draft", { ...store.get("draft", {}), name: "" });
       launchInFlight = false;
-      location.hash = `#/order/${encodeURIComponent(keys[0])}`;
+      location.hash = `#/order/${encodeURIComponent(sent.keys[0])}`;
     } catch (e) {
       launchInFlight = false;
       if (!current()) { refreshYou?.(); return; }
       lastError = e.message; refresh();
     }
   };
-}
-
-/** Per host: chains it was paid for (owed), those still paid for (active), void orders, and the coin paid. */
-function statsByHost() {
-  const stats = new Map();
-  for (const o of market.orders) {
-    const v = verdicts.get(o.key);
-    const s = stats.get(o.host) ?? { owed: 0, active: 0, void: 0, paid: 0n };
-    if (v?.kind === "owed") { s.owed++; if (v.active) s.active++; }
-    if (v?.kind === "void") s.void++;
-    s.paid += o.paid;
-    stats.set(o.host, s);
-  }
-  return stats;
-}
-function recordLine(s) {
-  if (!s || !s.owed) return `<span class="muted">No orders yet</span>`;
-  return `${s.owed} sold · ${s.active} hosted now`;
 }
 
 // ---- Buy coin: the main way to get coin ----
@@ -852,180 +848,194 @@ function showPending() {
 
 
 // ---- Hosts ----
+const TERMS_HINT = "What it says it takes: the largest block rate and new state a block.";
 async function viewHosts(view, _, current) {
   const m = await loadMarket();
-  const stats = statsByHost();
   // Priced for the chain the Launch page is set to (its rules do not change the price).
   const d = draft();
   const s = draftSpec(d, {});
-  const priced = { offers: s.error ? [] : offersFor({ terms: m.terms, parent: d.parent, spec: s.spec }) };
+  const priced = s.error ? [] : offersFor({ terms: m.terms, parent: d.parent, spec: s.spec });
   if (!current()) return;
-  const hosts = [...new Set(priced.offers.map((x) => x.host)), ...[...m.terms.keys()].map((k) => k.split("/")[0])].filter((h, i, a) => a.indexOf(h) === i);
+  const hosts = [...new Set([...priced.map((x) => x.host), ...m.terms.keys(), ...m.leases.filter((l) => l.live).map((l) => l.host)])];
+  const row = (l) => `<tr data-lease="${esc(l.key)}"><td><span class="mono">${esc(l.path)}</span><br><span data-state><button class="btn small" data-check="${esc(l.key)}">Check</button></span></td><td class="small">${formatRate(l.hashrate)}</td><td class="small" data-got></td><td class="small" data-last></td><td class="small" data-started></td></tr>`;
   view.innerHTML = `
   <section><h1>Hosts</h1>
-    <p class="lead">What each host charges for your chain, the hash rate it claims, and the hash rate its blocks show.</p>
-    <p class="small muted">For the chain set on <a href="#/">Launch</a>: ${s.error ? esc(s.error) : `${fmt(s.spec.maxBlockSize / 1000)} kB blocks every ${s.spec.targetBlockTime / 1000} s, ${fmt(s.spec.maxStateGrowth / 1000)} kB of new state a block, under ${esc(d.parent)}`}. Offers that take it first, cheapest per market block; a dash marks one that does not.</p></section>
+    <p class="lead">What each host charges, the hash rate it promises, and what the chains it runs now are getting.</p>
+    <p class="small muted">Hosts that take the chain set on <a href="#/">Launch</a> come first, cheapest per market block${s.error ? "" : ` (${fmt(s.spec.maxBlockSize / 1000)} kB blocks every ${s.spec.targetBlockTime / 1000} s, under ${esc(d.parent)})`}.</p></section>
   <section class="stack">${hosts.length === 0 ? `<div class="empty">No host has made an offer yet.</div>` : hosts.map((h) => {
-    const st = stats.get(h);
-    const offers = [...m.terms].filter(([k]) => k.startsWith(`${h}/`)).map(([k, offer]) => priced.offers.find((x) => x.k === k) ?? { k, host: h, id: k.split("/")[1], offer });
+    const t = m.terms.get(h), leases = hostedBy(m, h), fits = priced.some((x) => x.host === h);
     return `<div class="card stack" data-host="${esc(h)}">
-      <div><h3 class="mono">${esc(hostName(h))}</h3><p class="mono muted small">${esc(h)}</p></div>
+      <div class="row"><h3 class="mono">${esc(hostName(h))}</h3>${!t ? `<span class="pill">Not selling now</span>` : t.sells !== "new" ? `<span class="pill">Renewals only</span>` : fits ? `<span class="pill ok">Takes your chain</span>` : `<span class="pill">Not for your chain</span>`}</div>
+      <p class="mono muted small">${esc(h)}</p>
       <div class="grid">
-        <div><p class="muted small">Chains sold</p><p class="stat">${st?.owed ?? 0}</p><p class="small muted">${st ? `${st.active} hosted now` : "No orders yet"}</p></div>
-        <div><p class="muted small">Void orders</p><p class="stat">${st?.void ?? 0}</p><p class="small muted">The buyer's order did not hold up</p></div>
-        <div><p class="muted small">Burned for it</p><p class="small" data-burns>…</p></div>
+        ${t ? `<div><p class="muted small">Price</p><p class="stat">${fmt(t.price)}</p><p class="small muted">${coinName} per ${duration(t.period)}</p></div>
+        <div><p class="muted small">Promises each chain</p><p class="stat">${formatRate(t.hashrate)}</p><p class="small muted">whoever mines it</p></div>` : ""}
+        <div><p class="muted small">Record</p><p class="small" data-record>${leases.length ? "Checking its chains…" : ""}</p></div>
       </div>
-      <div class="table-scroll"><table><thead><tr><th>Offer</th><th class="num">Your chain</th><th>Takes</th><th>Hash rate</th><th>Blocks pay</th></tr></thead><tbody>${offers.map((x) => `<tr data-offer="${esc(x.k)}"><td class="mono">${esc(x.id)}</td>
-        <td class="num">${x.price === undefined ? "—" : `<b>${fmt(x.price)}</b>`} <span class="muted small">per ${duration(x.offer.period)}</span></td>
-        <td class="small">chains of up to ${fmt(x.offer.throughput)} bytes/s of blocks and ${fmt(x.offer.storage)} bytes of state growth a block<br><span class="muted">under ${x.offer.under.map(esc).join(", ")}</span></td>
-        <td class="small">claims ${formatRate(x.offer.hashrate)}<br><span data-delivered>delivered: …</span></td>
-        <td class="mono small">${esc(short(x.offer.blocks))}</td></tr>`).join("")}</tbody></table></div>
+      ${leases.length ? `<div class="table-scroll"><table><thead><tr><th>Chain it runs</th><th>Promised</th><th>Got lately</th><th>Last block</th><th>Started</th></tr></thead><tbody>${leases.map(row).join("")}</tbody></table></div>` : ""}
+      <p class="small muted">${t ? `<span title="${TERMS_HINT}">Takes up to ${fmt(t.throughput)} bytes/s of blocks and ${fmt(t.storage)} bytes of new state a block</span>, under ${t.under.map(esc).join(", ")}. ` : ""}Burned for it: <span data-burns>…</span></p>
     </div>`;
   }).join("")}</section>
   <section class="card soft small">
-    <details><summary><b>How hosts are judged, and what this can't show</b></summary><div class="stack" style="margin-top:12px">
-    <p>An offer sets one price a period for a chain, the largest block rate (block size over block time) and state growth a block it takes, and the parent chains it sells under: a host runs each of them, and you can order a chain directly under one. You pay for your chain alone. An order asserts the offer unchanged, so it pays exactly the terms you saw; the market refuses one under another parent, or paying less than the price.</p>
-    <p>An order is judged as soon as it is in a block: owed from that block until its paid time runs out, or void (its genesis did not check out, or its block rate or state growth is above the offer's). A host can raise its count by buying its own chains.</p>
-    <p>“Claims” is the host's own word: the hash rate it mines every chain it hosts with. “Delivered” reads, by CID, up to a day of blocks (at most 200) of up to three chains the host is paid to host now, from a node serving each chain's genesis, and shows the lowest hash rate credited to the offer's block address. A host that mines less than it claims shows here; don't renew with it.</p>
+    <details><summary><b>How to read a host's record, and what it can't show</b></summary><div class="stack" style="margin-top:12px">
+    <p>A host promises each chain a hash rate when it is paid, and the promise is written on the market. What the chain got is read from its own blocks: up to a day of them, at most ${MAX_BLOCKS}, each checked against its CID. It counts every miner's blocks, because what protects your chain is its hash rate, not whose it is.</p>
+    <p>Nothing makes a host keep its promise: there are no refunds. If your chain gets less than it was promised, don't renew.</p>
+    <p>Blocks come at random, so a chain is called below its promise only when it is further below than bad luck explains. A new chain starts at almost no difficulty, and its first blocks prove little work; until its blocks slow to near their intended pace, and for its first day at most, it is warming up.</p>
+    <p>Only chains running now can be checked. A host deletes a chain when its paid time ends, so a host that let past buyers down can look like a new one: take a short record as unknown, not as good. A host can also lease chains from itself to look busy.</p>
+    <p>At most ${MAX_CHAINS} of a host's chains are checked unasked, picked at random. Press Check for the others.</p>
     <p>“Burned” is coin sent, by anyone, to an address nobody can spend from, named for the host, on each chain from Nexus down to the market. Each chain's coin is its own, so they are never added up. A burn costs whoever made it; it says nothing about how a host serves.</p>
     </div></details>
   </section>`;
+  const show = async (l) => {
+    const el = [...view.querySelectorAll("[data-lease]")].find((x) => x.dataset.lease === l.key);
+    if (el) $("[data-state]", el).innerHTML = `<span class="muted small">Checking…</span>`;
+    const c = await check(m, l);
+    if (!el || !current()) return;
+    $("[data-got]", el).textContent = c.rate === undefined ? "—" : formatRate(c.rate);
+    $("[data-last]", el).textContent = c.last === undefined ? "—" : ago(c.last);
+    $("[data-started]", el).textContent = c.started === undefined ? "—" : ago(c.started);
+    $("[data-state]", el).innerHTML = statePill(c.state);
+  };
+  for (const b of view.querySelectorAll("[data-check]")) b.onclick = () => show(m.leases.find((l) => l.key === b.dataset.check));
   // Each host's burns, chain by chain along the market's path, never summed.
   const chains = pathFromNexus(cfg.market);
   for (const h of hosts) {
-    const el = view.querySelector(`[data-host="${h}"] [data-burns]`);
+    const card = view.querySelector(`[data-host="${h}"]`);
+    for (const l of sampleOf(m, h)) show(l);
+    recordFor(m, h).then((record) => { if (current()) { const el = $("[data-record]", card); el.textContent = record.text; el.style.color = record.bad ? "var(--bad)" : ""; } });
     Promise.all(chains.map((p) => r.account(p, burnAddress(sdk, h)).then((a) => a.balance, () => undefined))).then((burned) => {
       if (!current()) return;
       const parts = chains.map((p, i) => burned[i] === undefined ? "" : `${fmt(burned[i])} ${p === cfg.market ? "market" : p}`).filter(Boolean);
-      el.textContent = parts.join(" · ") || "nothing it can read";
-    });
-  }
-  // What each offer's block address is credited with on the chains its host is paid to host.
-  for (const h of hosts) for (const [k, offer] of [...m.terms].filter(([k]) => k.startsWith(`${h}/`))) {
-    delivered(m, h, offer).then((dl) => {
-      const el = view.querySelector(`[data-offer="${CSS.escape(k)}"] [data-delivered]`);
-      if (el && current()) el.textContent = `delivered: ${deliveredText(dl)}`;
+      $("[data-burns]", card).textContent = parts.join(" · ") || "nothing it can read";
     });
   }
 }
 
 // ---- Your chains ----
-async function viewOrders(view) {
-  const m = await loadMarket(true);
-  const local = new Set(store.get("orders", []));
-  const mine = launches(m).filter((o) => (me && o.payer === me.address) || local.has(o.key));
-  const waiting = [...local].filter((k) => !m.orders.some((o) => o.key === k));
-  view.innerHTML = `<section><h1>Your apps</h1><p class="lead">Apps you paid hosts to run, from this browser's account.</p></section>
-  <section>${mine.length + waiting.length === 0 ? `<div class="empty">None yet. <a href="#/">Launch an app</a>.</div>` : `<div class="table-scroll"><table><thead><tr><th>App</th><th>Host</th><th>Verdict</th><th>Paid until</th></tr></thead><tbody>
-    ${waiting.map((k) => `<tr><td><a href="#/order/${encodeURIComponent(k)}" class="mono">${esc(parseOrderKey(k)?.path ?? k)}</a></td><td></td><td><span class="pill info">Paying</span></td><td></td></tr>`).join("")}
-    ${mine.map((o) => { const v = verdicts.get(o.key); return `<tr><td><a href="#/order/${encodeURIComponent(o.key)}" class="mono">${esc(o.path)}</a></td><td class="mono">${esc(hostName(o.host))}</td><td>${pill(v)}</td><td class="small">${v?.kind === "owed" ? (v.active ? `in ${duration(v.until - m.height)}` : "ended") : ""}</td></tr>`; }).join("")}
-  </tbody></table></div>`}</section>`;
+const leaseRef = (key) => { const [, host, ...path] = key.split("/"); return { host, path: path.join("/") }; };
+/** The launches this browser sent, and this account's leases it did not. */
+function myLeases(m) {
+  const sent = revive(store.get("leases", []));
+  const rest = m.leases.filter((l) => me && l.buyer === me.address && !sent.some((x) => x.key === l.key && x.genesis === l.genesis));
+  return [...rest.map((l) => ({ key: l.key, genesis: l.genesis, until: l.until, height: m.height })), ...sent.reverse()];
 }
-const pill = (v) => ({
-  owed: v?.active ? `<span class="pill ok">Owed</span>` : `<span class="pill">Ended</span>`,
-  void: `<span class="pill bad">Void</span>`,
-})[v?.kind] ?? `<span class="pill">Unknown</span>`;
+const STANDING = {
+  paid: `<span class="pill ok">Paid</span>`, ended: `<span class="pill">Ended</span>`, paying: `<span class="pill info">Paying</span>`,
+  taken: `<span class="pill bad">Taken</span>`, lost: `<span class="pill warn">Not in a block</span>`,
+};
+async function viewOrders(view, _, current) {
+  const m = await loadMarket(true);
+  if (!current()) return;
+  const mine = myLeases(m);
+  view.innerHTML = `<section><h1>Your apps</h1><p class="lead">Apps you paid hosts to run, from this browser's account.</p></section>
+  <section>${mine.length === 0 ? `<div class="empty">None yet. <a href="#/">Launch an app</a>.</div>` : `<div class="table-scroll"><table><thead><tr><th>App</th><th>Host</th><th></th><th>Paid until</th><th>Hash rate</th></tr></thead><tbody>
+    ${mine.map((x) => { const { host, path } = leaseRef(x.key), state = standing(m, x), lease = m.leases.find((l) => l.key === x.key); return `<tr><td><a href="#/order/${encodeURIComponent(x.key)}" class="mono">${esc(path)}</a></td><td class="mono">${esc(hostName(host))}</td><td>${STANDING[state]}</td><td class="small">${state === "paid" ? `in ${duration(lease.until - m.height)}` : ""}</td><td ${state === "paid" ? `data-promise="${esc(x.key)}"` : ""}></td></tr>`; }).join("")}
+  </tbody></table></div>`}</section>`;
+  for (const el of view.querySelectorAll("[data-promise]")) check(m, m.leases.find((l) => l.key === el.dataset.promise)).then((c) => { if (current()) el.innerHTML = statePill(c.state); });
+}
 
 async function viewOrder(view, key, current) {
   const m = await loadMarket(true);
-  const o = m.orders.find((x) => x.key === key);
   if (!current()) return;
-  const path = parseOrderKey(key)?.path ?? key;
-  if (!o) {
-    view.innerHTML = `<section class="stack"><h1 class="mono">${esc(path)}</h1><div class="notice info">Your payment is on its way into a block. This page updates by itself.</div></section>`;
-    setTimeout(() => current() && route(), 8000);
+  const { host, path } = leaseRef(key);
+  const mine = myLeases(m), sent = mine.find((x) => x.key === key), state = sent && standing(m, sent);
+  const lease = m.leases.find((l) => l.key === key);
+  const title = (pill) => `<section class="stack"><p><a href="#/orders">← Your apps</a></p><div class="row"><h1 class="mono" style="font-size:22px">${esc(path)}</h1>${pill}</div>
+    <p class="muted small">Leased from <span class="mono">${esc(hostName(host))}</span></p></section>`;
+  const say = {
+    paying: ["info", "Your payment is on its way into a block. This page updates by itself."],
+    lost: ["", `Your payment is not in a block after ${fmt(m.height - (sent?.height ?? 0n))} market blocks, so nothing is paid. It may still land; if you launch again, the market takes only one of the two.`],
+    taken: ["bad", `Someone else's payment for ${esc(path)} at this host landed first. The market refused yours, so you paid nothing. <a href="#/">Launch under another name</a>.`],
+    ended: ["", `This app's paid time has ended: the host stops running it and deletes it. <a href="#/">Launch it again</a> to start a new chain.`],
+  }[state ?? (lease?.live ? "paid" : "ended")];
+  if (say) {
+    view.innerHTML = `${title(STANDING[state ?? "ended"])}<div class="notice ${say[0]}">${say[1]}</div>`;
+    if (state === "paying" || state === "lost") setTimeout(() => current() && route(), 8000);
     return;
   }
-  const v = verdicts.get(o.key);
-  const header = `<section class="stack"><p><a href="#/orders">← Your apps</a></p><div class="row"><h1 class="mono" style="font-size:22px">${esc(o.path)}</h1>${pill(v)}</div>
-    <p class="muted small">Ordered from <span class="mono">${esc(hostName(o.host))}</span>, offer <span class="mono">${esc(o.id)}</span>: ${fmt(o.paid)} ${coinName} paid, in market block ${fmt(o.landed)}.</p></section>`;
-  if (v?.kind !== "owed") {
-    view.innerHTML = `${header}${v?.kind === "void" ? `<div class="notice bad"><b>Void:</b> ${esc(v.reason)}. The host does not owe this chain, and the payment is not refunded.</div>`
-      : `<div class="notice info">Not judged yet: ${esc(v?.reason ?? "the market is still being read")}. This page updates by itself.</div>`}`;
-    if (v?.kind !== "void") setTimeout(() => current() && route(), 15000);
-    return;
-  }
-  const genesis = v.genesis, spec = o.genesis.spec;
-  view.innerHTML = `${header}
+  const { genesis } = lease;
+  view.innerHTML = `${title(STANDING.paid)}
+  <section class="card stack"><div class="row"><h2>Hash rate</h2><span data-state></span></div>
+    <div class="grid">
+      <div><p class="muted small">Promised</p><p class="stat">${formatRate(lease.hashrate)}</p></div>
+      <div><p class="muted small">Got lately</p><p class="stat" data-got>…</p><p class="small muted">from every miner</p></div>
+      <div><p class="muted small">Last block</p><p class="stat" data-last>…</p></div>
+    </div><p class="small muted" data-why></p></section>
   <section class="card stack"><div class="grid">
-    <div><p class="muted small">Owed</p><p class="stat" style="font-size:20px">market blocks ${fmt(v.from)} to ${fmt(v.until)}</p><p class="small muted">${v.active ? `ends in ${duration(v.until - m.height)}` : "ended"} (the market is at ${fmt(m.height)})</p></div>
+    <div><p class="muted small">Paid until</p><p class="stat" style="font-size:20px">market block ${fmt(lease.until)}</p><p class="small muted">ends in ${duration(lease.until - m.height)} (the market is at ${fmt(m.height)})</p></div>
     <div><p class="muted small">Genesis</p><p class="mono small" style="word-break:break-all">${esc(genesis)}</p></div>
   </div></section>
   <section class="card stack" id="use"><h2>Use it</h2><p class="muted">Looking for nodes serving this chain…</p></section>
   <section class="stack" id="keep"></section>`;
+  check(m, lease).then((c) => {
+    if (!current()) return;
+    $("[data-state]", view).innerHTML = statePill(c.state);
+    $("[data-got]", view).textContent = c.rate === undefined ? "—" : formatRate(c.rate);
+    $("[data-last]", view).textContent = c.last === undefined ? "—" : ago(c.last);
+    $("[data-why]", view).textContent = {
+      kept: `Read from its last ${c.blocks} blocks.`, short: `Read from its last ${c.blocks} blocks: less than bad luck explains. Nothing refunds it; if it stays so, don't renew with this host.`,
+      warming: "A new chain starts at almost no difficulty. Its hash rate shows once its blocks slow to near their intended pace.", few: "Too few blocks yet to say whether the promise is kept.",
+      starting: "The host has not started it yet.", unserved: "No node that serves this chain could be found. If it stays so, don't renew with this host.", unread: "Its blocks could not be read now.",
+    }[c.state];
+  });
 
-  // The hosts this browser ordered this chain from, each owed now, for the same genesis.
-  const local = new Set(store.get("orders", []));
-  const hosting = launches(m).filter((x) => x.path === o.path && (local.has(x.key) || (me && x.payer === me.address))
-    && verdicts.get(x.key)?.kind === "owed" && verdicts.get(x.key).active && verdicts.get(x.key).genesis === genesis);
+  // The hosts paid to run this genesis now, whoever pays.
+  const hosting = m.leases.filter((l) => l.path === path && l.genesis === genesis && l.live);
 
-  // Keep it running: renew at the offer's terms now.
-  const k = `${o.host}/${o.id}`, termsNow = m.offers.get(k), offerNow = m.terms.get(k);
-  // A renewal pays for the genesis holding the path at this host: only this order's, while it does,
-  // at an offer that still sells under its parent and takes its spec.
-  const holds = holderOf({ orders: m.orders, verdicts, host: o.host, path: o.path }) === genesis;
-  const fits = offerNow && sellsUnder(offerNow, o.path) && !overLimits(offerNow, spec);
-  const price = holds && fits ? offerNow.price : undefined;
-  $("#keep").innerHTML = `<h2>Keep it running</h2><p class="muted">When paid time ends, this host may stop hosting the chain; anyone still hosting it keeps it. ${!holds ? `Another chain now holds ${esc(o.path)} at this host, so it sells no more time for this one.` : price !== undefined ? `Anyone can pay for more time: each period is ${duration(offerNow.period)} for ${fmt(price)} ${coinName}, at this offer's terms now.` : offerNow ? "This offer no longer sells under this chain's parent or no longer takes its size, so it sells no more time here." : "This offer is closed, so it sells no more time here."}</p>
-    ${price !== undefined ? `<div class="row"><div style="width:120px"><input id="more" type="number" min="1" value="7" aria-label="Periods"></div><button class="btn primary" id="renew">Pay for more</button><span class="small" id="renewNote"></span></div>` : ""}`;
+  // Keep it running: renew on the host's terms now. A renewal takes the hash rate promised now; a lower one is the buyer's alone to take.
+  const termsNow = m.offers.get(host), t = m.terms.get(host), owner = me?.address === lease.buyer;
+  const why = !t ? "This host's offer is closed, so it sells no more time." : !t.under.includes(parentOf(path)) ? "This host no longer sells under this chain's parent, so it sells no more time here."
+    : t.hashrate < lease.hashrate && !owner ? `This host now promises less (${formatRate(t.hashrate)}), and only the app's buyer may renew at that.` : undefined;
+  $("#keep").innerHTML = `<h2>Keep it running</h2><p class="muted">When paid time ends, this host stops hosting the chain and deletes it. ${why ?? `Anyone can pay for more time: each period is ${duration(t.period)} for ${fmt(t.price)} ${coinName}.${t.hashrate === lease.hashrate ? "" : ` Renewing changes the promise from ${formatRate(lease.hashrate)} to <b>${formatRate(t.hashrate)}</b>.`}`}</p>
+    ${why ? "" : `<div class="row"><div style="width:120px"><input id="more" type="number" min="1" value="7" aria-label="Periods"></div><button class="btn primary" id="renew">Pay for more</button><span class="small" id="renewNote"></span></div>`}`;
   $("#renew")?.addEventListener("click", async () => {
-    const periods = BigInt(Math.max(1, Math.floor(Number($("#more").value) || 1)));
-    if (!me) { $("#renewNote").textContent = "Make an account and buy coin first."; return; }
-    $("#renewNote").textContent = "Paying…";
+    const periods = BigInt(Math.max(1, Math.floor(Number($("#more").value) || 1))), button = $("#renew"), note = $("#renewNote");
+    if (!me) { note.textContent = "Make an account and buy coin first."; return; }
+    button.disabled = true; note.textContent = "Paying…";
     try {
+      // Kept to the lease as first read: a payment of ours that landed changes its end, and is never sent again on top.
       await send(async () => {
         const { nonce } = await r.account(cfg.market, me.address);
-        const fresh = await r.market(cfg.market);
-        const text = fresh.offers.get(k);
-        if (text === undefined) throw new Error("This offer has closed: it sells no more time.");
-        if (text !== termsNow) throw new Error("The offer's terms changed. Reload to pay at them.");
-        const w = renewWrite({ host: o.host, id: o.id, terms: text, payer: me.address, n: nonce, path: o.path, genesis, periods });
+        const fresh = await leaseMarket(sdk, r, cfg.market), now = fresh.leases.find((l) => l.key === key);
+        if (now?.text !== lease.text) throw new Error("This lease changed since you opened this page: someone may have paid for more time. Reload to see it.");
+        if (fresh.offers.get(host) !== termsNow) throw new Error("The host's terms changed. Reload to pay at them.");
+        const w = renewLease({ m: fresh, lease: now, terms: termsNow, payer: me.address, periods });
         return recordsBody({ signer: me.address, nonce, chainPath: marketPath, actions: w.actions, payments: w.payments, fee: await fee(cfg.market) });
       });
-      $("#renewNote").textContent = "Paid. It counts once it is in a block.";
-    } catch (e) { $("#renewNote").textContent = e.message; }
+      note.textContent = "Paid. It counts once it is in a block; reload then to see it.";
+    } catch (e) { note.textContent = e.message; button.disabled = false; }
   });
 
   // Use it: the nodes serving this genesis, found through the entry's network.
-  const nodes = await nodesFor(o.path, genesis).catch(() => []);
+  const nodes = await nodesFor(path, genesis).catch(() => []);
   if (!current()) return;
   if (!nodes.length) {
-    $("#use").innerHTML = `<h2>Use it</h2><p class="muted">No node serves this chain yet: the host starts it from the genesis your order carries. This page checks again by itself.</p>`;
+    $("#use").innerHTML = `<h2>Use it</h2><p class="muted">No node serves this chain yet: the host starts it from the genesis your lease carries. This page checks again by itself.</p>`;
     setTimeout(() => current() && route(), 15000);
     return;
   }
   await rulesReady.catch(() => {});
-  const now = await nodesNow(nodes, o.path);
-  const anchor = await chooseAnchor({ now, chain: o.path, genesis });
+  const now = await nodesNow(nodes, path);
+  const [anchor, spec] = await Promise.all([chooseAnchor({ now, chain: path, genesis }), specAt(nodes[0], genesis).catch(() => readerAt(nodes[0]).spec(path))]);
   if (!current()) return;
   const policies = spec.wasmPolicies ?? [];
   const rulesKnown = policies.length === 0 || RULES.own.cid !== undefined;
   const ownKeys = policies.some((p) => p.moduleCID === RULES.own.cid);
   const top = now.filter((x) => x.error === undefined).reduce((a, x) => (x.height > a ? x.height : a), 0n);
-  const blockTime = spec.targetBlockTime ?? 60_000;
+  const blockTime = Number(spec.targetBlockTime ?? 60_000);
   const pinNote = anchor.checkpoint !== undefined
     ? `Pins block ${fmt(anchor.height)}; refresh it when you redeploy, about every ${fmt(WALK)} blocks (${blocksTime(WALK, blockTime)} at this chain's block time).`
     : `Pins the chain's genesis; once the chain is past ${fmt(CHECKPOINT_AFTER)} blocks (${blocksTime(Number(CHECKPOINT_AFTER), blockTime)} at this chain's block time), copy it again to pin a recent block.`;
   // No sponsors: a sponsor is a service of its own, not part of an offer. Writes pay fees from the writing key.
-  const use = { sdkURL: SDK_URL, chain: o.path, anchor, nodes, ownKeys };
+  const use = { sdkURL: SDK_URL, chain: path, anchor, nodes, ownKeys };
   $("#use").innerHTML = `<h2>Use it</h2>
     <div class="grid"><div><p class="muted small">Served by</p><p class="mono small">${nodes.map(esc).join("<br>")}</p></div>
     <div><p class="muted small">Height</p><p class="stat">${fmt(top)}</p></div>
-    <div><p class="muted small">You ordered it from</p><p class="mono small">${hosting.map((x) => esc(hostName(x.host))).join("<br>") || "No host, from this browser"}</p></div></div>
-    <p class="small" id="making">${hosting.map((x) => `<span data-making="${esc(x.key)}"></span>`).join("<br>")}</p>
+    <div><p class="muted small">Hosts paid to run it</p><p class="mono small">${hosting.map((x) => esc(hostName(x.host))).join("<br>")}</p></div></div>
     ${!rulesKnown ? `<div class="notice bad">The rule presets did not load, so this page can't tell which keys this chain lets you write. <a href="" onclick="location.reload();return false">Reload</a> to try again.</div>`
     : `<p class="muted">Paste this into any web page. It writes one key and reads it back, checking what it reads against a pinned block. ${pinNote} ${nodes.length > 1 ? "It reads a block only once two of these nodes hold it." : "Only one node serves the chain, so reads trust it: it could serve a made-up block."} Writes pay their fee in this chain's coin from the writing key (your premine is yours); a fee sponsor, a separate service, can pay instead: add its URL as <span class="mono">sponsors</span>.</p>
      <pre class="mono card soft" style="white-space:pre-wrap;margin:0" id="snippet">${esc(snippet(use))}</pre>
      <div class="row"><button class="btn small" id="copy">Copy</button><button class="btn small" id="tryWrite">Test write</button><span class="small" id="tryNote"></span></div>`}`;
-  // The hash rate each of your hosts' block address is credited with on this chain, against its claim.
-  for (const x of hosting) {
-    const t = parseOffer(x.terms);
-    if (!t) continue;
-    creditedOn(o.path, genesis, t.blocks).catch((e) => ({ reason: `its blocks could not be read (${e.message})` })).then((c) => {
-      const el = document.querySelector(`[data-making="${CSS.escape(x.key)}"]`);
-      if (el && current()) el.textContent = `${hostName(x.host)}: ${c.rate === undefined ? c.reason : `${formatRate(c.rate)} credited over the last day`}, of ${formatRate(t.hashrate)} claimed.`;
-    });
-  }
   $("#copy")?.addEventListener("click", () => navigator.clipboard?.writeText($("#snippet").textContent).then(() => { $("#tryNote").textContent = "Copied."; }, () => {}));
   $("#tryWrite")?.addEventListener("click", async () => {
     const note = $("#tryNote");
@@ -1057,7 +1067,7 @@ async function viewOrder(view, key, current) {
 
 // ---- Account ----
 async function viewWallet(view) {
-  view.innerHTML = `<section><h1>Your account</h1><p class="lead">A key kept in this browser. It holds your ${coinName} and signs your orders. Download it to keep it: anyone with the file can spend from it.</p></section>
+  view.innerHTML = `<section><h1>Your account</h1><p class="lead">A key kept in this browser. It holds your ${coinName} and signs your payments. Download it to keep it: anyone with the file can spend from it.</p></section>
   <section class="stack">${me ? `<div class="card stack"><div><p class="muted small">Address</p><p class="mono">${esc(me.address)}</p></div>
     <div class="row"><button class="btn" id="download">Download key file</button><button class="btn" id="forget">Forget it here</button></div></div>` : `<div class="empty">No account in this browser yet.</div>`}
     <div class="card stack"><h3>Use a key file</h3><p class="muted small">A file from <span class="mono">lattice key generate</span>, or one downloaded here.</p><input type="file" id="import" accept=".json"><p class="small" id="importNote"></p></div></section>`;

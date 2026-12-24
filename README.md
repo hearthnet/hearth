@@ -4,9 +4,9 @@ A home for your chain.
 
 Launch a chain without running a node. You buy coin, mint your chain's
 genesis in your browser (with its proof of work, trivial at a genesis's
-easiest target), and pay a host by the period to run it: the order carries
-the genesis, and the host stores it and every block after it, and mines it. Anyone can check
-what each host's blocks did.
+easiest target), and pay a host by the period to run it: the lease carries
+the genesis, and the host stores it and every block after it, and promises
+the chain a hash rate. Anyone can check what each chain got.
 
 Hosts mine every chain they host, all the time, with all their hash rate,
 paid to their sponsor's key. Anyone else may mine a chain too, for its block
@@ -15,13 +15,13 @@ reward.
 There is no server. The market is a chain with a policy; the page reads it
 from any node that hosts it and checks every record against its CID.
 
-**This branch is between two markets.** `hearth sell`, `stop` and `status`
-sell leases, on a v4 market (`chain/policy-v4.wasm`, `client/leases.mjs`),
-and refuse any other (`leaseMismatch`). No v4 market runs yet, so
-`--market` must name one of your own (`chain/spec-v4.json`). The web page
-still reads and writes orders on the v3.1 markets: `Nexus/testnet/hearth-87e175`
-(`chain/market-v31-testnet.json`) and `Nexus/hearth` (`chain/market.json`),
-and refuses any other (`marketMismatch`). To sell on those, use Hearth 3.2.0.
+**This branch needs a v4 market.** The page, `hearth sell`, `stop` and
+`status` work with leases (`client/leases.mjs`) on a market running
+`chain/policy-v4.wasm`, and refuse any other (`leaseMismatch`). None runs in
+public yet: name one of your own (`chain/spec-v4.json`) with `--market`, or
+`?market=` and `?genesis=` on the page. The v3.1 markets,
+`Nexus/testnet/hearth-87e175` (`chain/market-v31-testnet.json`) and
+`Nexus/hearth` (`chain/market.json`), are for Hearth 3.2.0.
 
 ## Sell hosting in one command
 
@@ -249,15 +249,25 @@ for a backoff.
 
 A buyer pays for a result: its chain gets the hash rate its lease names,
 whoever mines it. `deliveredHashrate` in `client/leases.mjs` reads that from
-the chain's own blocks, up to now, so a chain nobody mines falls behind: a
-block at `target` stands for 2^256 / (target + 1) hashes. Under 30 blocks it
-gives no rate, and a new chain is short of any promise until its difficulty
-has caught up.
+the chain's own blocks over the last day (at most 200 on the page, 500 in
+`hearth status`), up to now, so a chain nobody mines falls behind: a block
+at `target` stands for 2^256 / (target + 1) hashes.
+
+`promiseState` says what that means, the same way on the page and in
+`hearth status`. Blocks come at random, so a chain is short of its promise
+only when it is further below than bad luck explains (`rate × (1 + 2/√n +
+2/n)` still under it, from `n` blocks), and the promise is kept only from 30
+blocks or more. A new chain starts at almost no difficulty, which climbs
+under 1% a block, so it is warming up while its blocks come over four times
+as fast as its spec says, for its first day at most.
 
 Nothing enforces the promise: the market sees no other chain's work, and no
 policy can hold a payment back. A buyer that is let down does not renew, and
-anyone can read what a host's chains get before leasing from it. Only running
-chains can be read: a host deletes a chain once its lease has ended.
+anyone can check a host before leasing from it. Its record is the chains it
+runs **now**: it deletes a chain when its lease ends, so past failures leave
+nothing to read, and a short record means unknown, not good. The page checks
+up to three of a host's chains, picked at random, and any other when asked;
+it does not pick a host for a buyer when it found one of its chains short.
 
 ## Burns
 
@@ -344,35 +354,6 @@ of one path write one key, so the second never lands and pays nothing.
 Landing late buys less time for the same coin. The policy does not read the
 genesis: `startLease` checks it, and the host's limits, before the buyer signs.
 
-**Orders (v3.1).** The policy (`policy/src/lib.rs`) filters keys and coin, and
-reads one value: the offer an order asserts. It refuses an order unless
-that offer parses (the lines above), the order's path is a direct child of
-one of its `under` chains, and `<paid>` is at least its `price`.
-
-| Key | Written by | Value (read off chain) |
-|---|---|---|
-| `offer/<host>/<id>` | the host: written, changed in place, deleted to close | the lines above |
-| `order/<host>/<id>/<payer>/<n>/<paid>/<path>` | the payer, once; pays the host `<paid>` and asserts the offer unchanged in the same transaction | the genesis as the buyer minted it (its CID, its Volumes and policy modules, and its child-only proofs), or `renew <genesis CID>` to pay for more time on that genesis |
-
-**Verdicts** (`client/verdict.mjs`, the same module in the host and the
-page), final once the order is in a block, at the offer's terms in that
-block:
-
-- **void**: a path that is not under Nexus or is the market or a chain
-  above it; a genesis that does not check out (its Volumes not exactly its
-  own, a spec out of range, or proofs that do not prove this block at this
-  path); a spec (the genesis's, or for a renewal the genesis it renews)
-  above the offer's `throughput` (`maxBlockSize × 1000 > throughput ×
-  targetBlockTime`, the block time in ms, so nothing rounds) or `storage`
-  (`maxStateGrowth > storage`); another genesis landing at that host (any
-  of its offers) and path while the genesis holding it there is still paid
-  for; a renewal naming another genesis than the one holding the path at
-  that host when it lands; an order that cannot be judged is void, never
-  the rest. The price and the parent need no verdict: the policy refused
-  any order wrong in either;
-- **owed**: from the block it landed in, for `floor(paid / price)` periods
-  of `period` market blocks; renewals add time from where it ends.
-
 The market records only what each seller is paid to run. Which genesis
 holds a path is the chains' to decide (its work), not the market's: a lease
 buys hosting, not the name. Committing the genesis on the parent chain does
@@ -442,9 +423,10 @@ cd policy && cargo test --lib && RUSTFLAGS="--remap-path-prefix=$HOME=/home --re
   cargo build --release --target wasm32-unknown-unknown && cp target/wasm32-unknown-unknown/release/hostmarket_policy.wasm ../chain/policy-v31.wasm
 policy/check.sh                                                        # chain/policy-v31.wasm is this build of policy/src
 (cd policy-v4 && cargo test --lib) && policy-v4/check.sh               # the v4 policy on a model chain, and chain/policy-v4.wasm its build
-npm test                                                               # verdicts, hearth sell, the miner, launch, earn, burns, sell-coin, the committed policy module
+npm test                                                               # leases, the page's launch and records, hearth sell, the miner, launch, earn, burns, sell-coin, the committed policy module
 LATTICE=<dir>/lattice SPONSOR=<lattice-sponsor> node test/e2e-seller.mjs  # hearth sell, a lease, a kill and restart, hearth stop
 LATTICE=<dir>/lattice [SPLIT=bob] node test/e2e-leases.mjs                # two mining nodes: a race, a split, an ended lease
+LATTICE=<dir>/lattice PLAYWRIGHT=<playwright/index.mjs> node test/e2e-app.mjs  # the page in a browser: two hosts' records, a launch, a renewal (KEEP=1 leaves it up)
 ```
 
 `vendor/` holds two builds of lattice-sdk at commit `258dc92`.

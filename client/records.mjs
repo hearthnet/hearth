@@ -1,12 +1,6 @@
-// The market chain's records. The policy filters their keys (who signs,
-// written once, the offer asserted, the host paid what the key says) and an
-// order's asserted offer (its parent and price); what the values say is read
-// here, the same way by the host, the web app and the tests.
-//
-//   offer/<host>/<id>                          the host's terms, edited in place
-//   order/<host>/<id>/<payer>/<n>/<paid>/<path>  the chain's genesis, or
-//                                                `renew <genesis CID>` to pay
-//                                                for more time on that genesis
+// What a lease's records hold (client/leases.mjs), read the same way by the
+// host, the web app and the tests: addresses, paths, and the genesis a buyer
+// leaves for its host.
 
 // An account address in its one canonical spelling, as the policy's
 // `is_address`: base32 CIDv1 dag-cbor sha2-256, `bafyrei` then 52 characters,
@@ -22,63 +16,6 @@ export function decimal(text) {
 export const isPath = (path) => typeof path === "string" && path.length > 0 && path.split("/").every((s) => s !== "");
 export const parentOf = (path) => path.split("/").slice(0, -1).join("/");
 
-export const offerKey = (host, id) => `offer/${host}/${id}`;
-export const orderKey = ({ host, id, payer, n, paid, path }) => `order/${host}/${id}/${payer}/${n}/${paid}/${path}`;
-/** What an order's value starts with when it only pays for more time on a chain already ordered. */
-export const RENEW = "renew";
-/** A renewal's value: `renew <cid>`, naming the genesis it pays for. */
-export const renewValue = (cid) => `${RENEW} ${cid}`;
-/** Whether an order's value is a renewal (a genesis is JSON, so never starts so). */
-export const isRenewal = (value) => typeof value === "string" && value.startsWith(RENEW);
-/** The genesis CID a renewal's value names, or undefined when it is not exactly `renew <cid>`. */
-export const renewedGenesis = (value) => /^renew (bafy[a-z2-7]{50,})$/.exec(value)?.[1];
-
-/** `{ host, id }` from an `offer/` key, or undefined. */
-export function parseOfferKey(key) {
-  const parts = key.split("/");
-  if (parts[0] !== "offer" || parts.length !== 3) return undefined;
-  const [, host, id] = parts;
-  return isAddress(host) && id !== "" ? { host, id } : undefined;
-}
-
-/** `{ host, id, payer, n, paid, path }` from an `order/` key, or undefined. */
-export function parseOrderKey(key) {
-  const parts = key.split("/");
-  if (parts[0] !== "order" || parts.length < 7) return undefined;
-  const [, host, id, payer, count, amount, ...rest] = parts;
-  const n = decimal(count), paid = decimal(amount);
-  if (!isAddress(host) || !isAddress(payer) || id === "" || n === undefined || !paid || rest.some((s) => s === "")) return undefined;
-  return { host, id, payer, n, paid, path: rest.join("/") };
-}
-
-// ---- offers ----
-
-/**
- * An offer's lines, exactly these, in order, each a canonical decimal up to
- * 2^64 - 1 but `blocks` and `under`:
- *
- *   hashrate <n>     the host's mining power in hashes per second, merged
- *                    over every chain it hosts: each gets all of it. A
- *                    claim, not a price; readers measure what each chain
- *                    gets (client/mining.mjs).
- *   price <n>        coin per period for one chain, at least 1
- *   period <n>       market blocks a period lasts, at least 1
- *   throughput <n>   the largest block rate it takes, maxBlockSize ÷
- *                    targetBlockTime, in bytes per second
- *   storage <n>      the largest maxStateGrowth it takes, bytes per block
- *   blocks <address> where the host's blocks pay: how readers find its work
- *   under <path>     a parent chain it sells under: one line each, at least
- *                    one, sorted (by bytes), no two the same
- *
- * The host edits the record in place and deletes it to close the offer. An
- * order asserts it unchanged, so it lands only on the terms it was priced
- * at; the policy (policy/src/lib.rs) reads it the same way, and refuses an
- * order whose path is not a child of an `under` path or that pays less than
- * `price`.
- */
-export const OFFER_FIELDS = ["hashrate", "price", "period", "throughput", "storage", "blocks"];
-
-const U64_MAX = (1n << 64n) - 1n;
 const utf8 = new TextEncoder();
 /** `a` before `b` by their UTF-8 bytes, as the policy orders `under` lines. */
 export function bytesBefore(a, b) {
@@ -86,35 +23,6 @@ export function bytesBefore(a, b) {
   for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] < y[i];
   return x.length < y.length;
 }
-
-/** An offer's terms (`under` a list of paths), or undefined when its text is not exactly its lines. */
-export function parseOffer(text) {
-  if (typeof text !== "string") return undefined;
-  const lines = text.split("\n");
-  if (lines.length <= OFFER_FIELDS.length) return undefined;
-  const offer = {};
-  for (const [i, name] of OFFER_FIELDS.entries()) {
-    const prefix = `${name} `;
-    if (!lines[i].startsWith(prefix)) return undefined;
-    const value = lines[i].slice(prefix.length);
-    offer[name] = name === "blocks" ? (isAddress(value) ? value : undefined) : decimal(value);
-    if (offer[name] === undefined || (name !== "blocks" && offer[name] > U64_MAX)) return undefined;
-  }
-  offer.under = [];
-  for (const line of lines.slice(OFFER_FIELDS.length)) {
-    const path = line.startsWith("under ") ? line.slice(6) : undefined;
-    if (!isPath(path) || (offer.under.length && !bytesBefore(offer.under.at(-1), path))) return undefined;
-    offer.under.push(path);
-  }
-  return offer.price > 0n && offer.period > 0n ? offer : undefined;
-}
-
-/** An offer's value as stored: `under` sorted, each once. */
-export const formatOffer = (offer) => [...OFFER_FIELDS.map((name) => `${name} ${offer[name]}`),
-  ...[...new Set(offer.under)].sort((a, b) => (bytesBefore(a, b) ? -1 : 1)).map((path) => `under ${path}`)].join("\n");
-
-/** Whether `offer` sells under `path`'s parent: the policy refuses an order elsewhere. */
-export const sellsUnder = (offer, path) => offer.under.includes(parentOf(path));
 
 /**
  * Why a chain with `spec` is too big for `offer`, or undefined: its block
@@ -128,10 +36,10 @@ export function overLimits(offer, spec) {
   return undefined;
 }
 
-// ---- orders ----
+// ---- the genesis a buyer leaves its host ----
 
 /**
- * An order's value: the chain's genesis as the buyer minted it, strict JSON
+ * An order value: the chain's genesis as the buyer minted it, strict JSON
  * with exactly these keys:
  *
  *   genesis   the genesis block's CID
