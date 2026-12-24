@@ -8,7 +8,8 @@
 // Each batch asks the node for a fresh template paying every level to
 // `to`, searches up to the template's search target (the easiest carried
 // chain's), and submits each hit through POST /mining/work. It logs the
-// rate it measures: the hash rate a seller offers.
+// rate it measures over the clock, fetching and submitting included: what
+// its chains get, and so what a seller can promise.
 import { createHash } from "node:crypto";
 
 /**
@@ -50,16 +51,35 @@ const GENESIS = { version: 1, transactions: { rawCID: "bafyreif7evarukmzptcevexe
   height: 0, timestamp: 1791094799000 };
 const VECTOR = "0179e03e9b0545582bb0aba1729d83b611b16e49abcefe44d6c1d35e85c4b3a3";
 
+/** How long the node has to take a block just made (ms): until then a second one at its height wins nothing. */
+const TAKEN_WITHIN = 1000;
+/** The hashes between templates meanwhile: the other chains lose nothing, and this one soon goes on. */
+const SHORT = 1n << 16n;
+
+/**
+ * How often a hit may end the search (ms, on average). Each costs round
+ * trips to the node, in which no chain gets a hash: one chain with next to
+ * no difficulty (a new one, or one made for blocks every few milliseconds)
+ * would take the machine from the others. So no hit is looked for that
+ * comes more often: `minimumWork`, the work this machine does meanwhile.
+ * Measured on one machine with lattice-node 7.0.1 and a new chain: 1.99 MH/s
+ * at 2000, 1.85 at 50, 1.33 with no limit; and the lower, the sooner a new
+ * chain climbs to its difficulty.
+ */
+const HIT_EVERY = 50;
+
 /** The chain paths from Nexus down to each of `paths`, parents first. */
 const withAncestors = (paths) => [...new Set(paths.flatMap((p) => p.split("/").map((_, i, s) => s.slice(0, i + 1).join("/"))))];
 
 /**
  * Mines every chain the node at `rpc` hosts, crediting `to`, in batches of
  * `batch` hashes. `fetchImpl` carries the node's secret. Returns
- * `{ stop, done, rate }`: `rate()` is the measured hashes per second.
+ * `{ stop, done, rate, hashes }`: `rate()` is the measured hashes per second,
+ * `hashes()` all it made.
  */
 export function miner({ rpc, fetchImpl, to, log = console.log, batch = 1n << 20n, idle = 1000 }) {
-  let stopped = false, wake, hashes = 0n, hashing = 0, since = Date.now(), measured = 0;
+  let stopped = false, wake, hashes = 0n, since = Date.now(), measured = 0;
+  let total = 0n, searched = 0n, searching = 0;   // hashes, and the milliseconds they took, the node's not counted
   const sleep = (ms) => new Promise((r) => { wake = r; setTimeout(r, ms); });
   const get = async (route) => {
     const response = await fetchImpl(new URL(route, rpc));
@@ -73,29 +93,35 @@ export function miner({ rpc, fetchImpl, to, log = console.log, batch = 1n << 20n
     return JSON.parse(text);
   };
   let said;
+  const made = new Map();  // path → the last block made there, `{ height, at }`
   const say = (line) => { if (line !== said) log((said = line)); };
 
   /** The chains the node hosts, as its operator `GET /config` lists them. */
   const hostedChains = async () => ((await get("/config")).status?.chains ?? []).filter((c) => c.actual === "hosted").map((c) => c.path);
 
   async function round(start) {
-    const t = await post("/mining/templates", { recipients: withAncestors(await hostedChains()).map((p) => ({ chainPath: p.split("/"), address: to })) });
+    const chains = withAncestors(await hostedChains()).map((p) => p.split("/"));
+    const least = searching > 0 ? BigInt(Math.round(Number(searched) / searching * HIT_EVERY)) : 0n;
+    const t = await post("/mining/templates", { recipients: chains.map((chainPath) => ({ chainPath, address: to })),
+      ...(least > 1n ? { minimumWork: chains.map((chainPath) => ({ chainPath, work: `0x${least.toString(16)}` })) } : {}) });
     const carried = (t.chains ?? []).map((c) => ({ path: c.chainPath.join("/"), target: BigInt(c.target), height: c.height }));
     if (!carried.length) { say("miner: the node's template carries no chain yet"); return false; }
     const prefix = t.prefixHex ? Buffer.from(t.prefixHex, "hex") : prefixOf(t.block);
-    for (let at = start; ;) {
-      const began = performance.now();
-      const hit = await search(prefix, BigInt(t.searchTarget), at, batch - (at - start));
-      hashing += performance.now() - began;
-      hashes += hit.hashes;
-      if (hit.nonce === null) return true;
-      const result = await post("/mining/work", { workID: t.workID, nonce: Number(hit.nonce) });
-      const cleared = carried.filter((c) => BigInt(`0x${hit.hash}`) <= c.target);
-      said = undefined;
-      log(`mined ${cleared.map((c) => `${c.path}@${c.height}`).join(" ")}: ${result.disposition}`);
-      // The template's blocks are spent: take a fresh one.
-      return true;
-    }
+    // Asked right after a block, the node may still give the height just made.
+    const again = (c) => { const last = made.get(c.path); return last?.height === String(c.height) && Date.now() - last.at < TAKEN_WITHIN; };
+    const count = carried.some(again) && batch > SHORT ? SHORT : batch;
+    const began = performance.now(), hit = await search(prefix, BigInt(t.searchTarget), start, count);
+    hashes += hit.hashes; total += hit.hashes; searched += hit.hashes; searching += performance.now() - began;
+    if (searching > 60_000) { searched /= 2n; searching /= 2; }   // the machine's pace lately
+    if (hit.nonce === null) return true;
+    const cleared = carried.filter((c) => BigInt(`0x${hit.hash}`) <= c.target);
+    if (cleared.length && cleared.every(again)) return true;   // ask again: the node may have taken it by now
+    const result = await post("/mining/work", { workID: t.workID, nonce: Number(hit.nonce) });
+    for (const c of cleared) made.set(c.path, { height: String(c.height), at: Date.now() });
+    said = undefined;
+    log(`mined ${cleared.map((c) => `${c.path}@${c.height}`).join(" ")}: ${result.disposition}`);
+    // The template's blocks are spent: take a fresh one.
+    return true;
   }
 
   const done = (async () => {
@@ -105,11 +131,9 @@ export function miner({ rpc, fetchImpl, to, log = console.log, batch = 1n << 20n
       let ok = false;
       try { ok = await round(start); start += batch; } catch (e) { say(`miner: ${e.message}`); }
       const now = Date.now();
-      // The machine's rate: hashes over the time spent hashing, not over the
-      // minute (an easy chain is mostly template fetches, not search).
-      if (now - since >= 60_000 && hashing > 0) { measured = Number(hashes) * 1000 / hashing; hashes = 0n; hashing = 0; since = now; log(`miner: ${Math.round(measured)} hashes per second`); }
+      if (now - since >= 60_000 && hashes > 0n) { measured = Number(hashes) * 1000 / (now - since); hashes = 0n; since = now; log(`miner: ${Math.round(measured)} hashes per second`); }
       if (!stopped && !ok) await sleep(idle);
     }
   })();
-  return { stop: () => { stopped = true; wake?.(); }, done, rate: () => measured };
+  return { stop: () => { stopped = true; wake?.(); }, done, rate: () => measured, hashes: () => total };
 }

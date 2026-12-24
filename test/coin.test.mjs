@@ -160,7 +160,9 @@ test("status reads at most a capped number of receipts, a few at a time, each wi
       return d.key === "k0" ? OTHER : undefined;
     } finally { live--; }
   } };
+  const awake = setInterval(() => {}, 1000);   // the deadlines alone do not keep the process up
   const paidBy = await receiptsOf({ n, ...exchangeOf(MARKET), deposits: deps, cap: 20, concurrency: 4, timeout: 50 });
+  clearInterval(awake);
   assert.equal(calls, 20, "capped");
   assert.ok(most <= 4, `at most 4 at once, saw ${most}`);
   assert.deepEqual([...paidBy], [["k0", OTHER]], "a read that fails or hangs counts as unread");

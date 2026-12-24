@@ -102,6 +102,19 @@ esac
   await assert.rejects(runManagedNode({ home, lattice, log: () => {}, pollMs: 50 }), /did not start; the end of .*node\.log:\nlisten 0\.0\.0\.0:4001: address already in use/);
 });
 
+test("chains kept by an older node are left alone: the seller is told how to go on, not to wipe them", async () => {
+  const home = temp(), lattice = join(temp(), "lattice"), chains = join(home, ".hearth/node/chains");
+  writeFileSync(lattice, `#!/bin/sh
+case "$1" in
+  init) mkdir -p "$3/chains"; echo '{"rpc": 1}' > "$3/lattice.json" ;;
+  up) echo "Error: The node store is incompatible (schema epoch or Nexus genesis changed); stop the process, wipe its complete configured storage directory, and restart."; exit 1 ;;
+esac
+`);
+  chmodSync(lattice, 0o755);
+  await assert.rejects(runManagedNode({ home, lattice, log: () => {}, pollMs: 50 }), (e) => /older Lattice node.*hearth@3\.2\.0 sell.*move that folder/.test(e.message) && !/wipe/.test(e.message));
+  assert.ok(existsSync(chains));
+});
+
 /** A stand-in node: `init` writes lattice.json (rpc `port`), `up` writes the cookie and answers as a node does until SIGTERM, its pid in <root>/up.pid. */
 function fakeLattice(port) {
   const dir = temp();

@@ -4,41 +4,37 @@ A home for your chain.
 
 Launch a chain without running a node. You buy coin, mint your chain's
 genesis in your browser (with its proof of work, trivial at a genesis's
-easiest target), and pay a host by the period to run it: the order carries
-the genesis, and the host stores it and every block after it, and mines it. Anyone can check
-what each host's blocks did.
+easiest target), and pay a host by the period to run it: the lease carries
+the genesis, and the host stores it and every block after it, and promises
+the chain a hash rate. Anyone can check what each chain got.
 
 Hosts mine every chain they host, all the time, with all their hash rate,
 paid to their sponsor's key. Anyone else may mine a chain too, for its block
 reward.
 
 There is no server. The market is a chain with a policy; the page reads it
-from any node that hosts it and checks every record against its CID.
+from any node that hosts it and checks every record against its CID. That
+shows a record is in the block the node named, not that the block is the
+chain's: before it pays for coin on sale, the page has the market's other
+nodes confirm the sale.
 
-This version reads and writes the v3.1 market's records: a buyer pays a
-flat price for the chain it orders alone, at a host that sells under that
-chain's parent. Its policy (`chain/policy-v31.wasm`) is fixed at genesis,
-so it runs on a new testnet market chain, `Nexus/testnet/hearth-87e175`
-(`chain/market-v31-testnet.json`), the default market (`TESTNET_MARKET` in
-`client/market.mjs`). The v3 market at `Nexus/testnet/hearth`
-(`chain/market-v3-testnet.json`) runs on, but this version does not read
-its offers. `hearth sell`, `stop` and `status` and
-the page read a market's spec first and refuse, saying so, any market whose
-policy is not exactly `chain/policy-v31.wasm` (`marketMismatch`), so this
-version never judges, unpins or writes on another. The mainnet market `Nexus/hearth`
-(`chain/market.json`) is the old one until it is launched again; this
-version of `hearth` does not sell on it.
+The market is `Nexus/hearth` on mainnet (`chain/market.json`), relaunched on
+2026-12-24 on the v4 policy, `chain/policy-v4.wasm`: hosts sell leases
+(`client/leases.mjs`). The page, `hearth sell`, `stop` and `status` use it
+unless `--market` (or `?market=` and `?genesis=`) names another, and refuse
+one on any other policy (`leaseMismatch`). The policy is part of a chain's
+genesis, so it never changes; a new one takes a new chain.
 
 ## Sell hosting in one command
 
 Why host: to earn Hearth coin (the market's coin), which pays for hosting
-and storage from any seller. Buyers' orders pay the seller's key; the
+and storage from any seller. Buyers' leases pay the seller's key; the
 blocks it makes pay its sponsor's key, 1,000 coin a market block.
 
 You need Node.js 22 or later, on macOS (Apple silicon) or Linux (x86-64):
 
 ```
-npx @hearthnet/hearth sell        # [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--hashrate <hashes/s>] [--id 1]
+npx @hearthnet/hearth sell        # [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--hashrate <hashes/s>] [--max-chains <n>]
 ```
 
 Hearth runs the node it sells from. The first time, it downloads a pinned
@@ -65,41 +61,42 @@ which layer lists each chain) and stops with "Hearth needs node 5.1.0 or
 newer (you have X: ...)" beside an older one, X as `GET /status` reports it. It makes the seller's key at
 `<root>/hearth/seller.json` (mode 0600; it prints the address, never the
 key, and refuses a key file others can read) unless there is one, has the
-node host the market (`Nexus/testnet/hearth-87e175` unless `--market` says, and
+node host the market (`--market`, and
 the chains above it), then sells in the foreground. A bad flag, or a
 `--root` where no node lives ("no node at <root>"), stops it before it
 writes anything. Every verb takes `--help`.
 
-**The offer.** `offer/<seller>/<id>` (`--id`, default `1`) is these lines,
-which the seller writes and changes in place:
+**The offer.** `offer/<seller>` is these lines, which the seller writes and
+changes in place:
 
 ```
-hashrate 5000000      hashes per second it mines with, over every chain it hosts
 price 1000            coin per period for one chain
 period 1440           market blocks a period lasts
 throughput 200000     the largest block rate it takes: maxBlockSize / targetBlockTime, bytes a second
 storage 1000000       the largest maxStateGrowth it takes, bytes a block
-blocks bafyrei...     the address its blocks pay: its sponsor's key
+hashrate 1700000      hashes per second it promises each chain, whoever mines it
+sells new             new chains and renewals, or `renewals` only
 under Nexus/testnet   a parent it sells under: one line each, at least one, sorted, each once
 ```
 
 `--price` is whole market coin, at least 1; `--period` is market blocks,
 or hours, days or weeks (`12h`, `1d`, `2w`) at the market's block time;
-`--throughput` is bytes a second and `--storage` bytes a block. The hash
-rate is `--hashrate`, else what its miner measured over its first minute:
-the offer waits for it. A buyer pays the price for the chain it orders
-alone, which must be a direct child of one of the offer's `under` chains:
-running every chain above it is the host's cost, recovered through its
-price. The offer sells under the market's parent (`Nexus/testnet` on the
-testnet market: test chains stay on testnet) and each `--under <path>`
-(repeat it). The seller keeps each of them hosted (in its fragment,
-below); the offer lists only those its node serves ("the node does not
-serve ..."), and is closed while it serves none. Leaving a parent out of `--under` stops new
-orders under it; chains already paid for stay owed. The seller rewrites
-the offer whenever the flags' terms or the address its blocks pay differ
-from what the market says (a measured hash rate is written once, not again
-as it wanders). An order asserts the offer's text unchanged, so an order
-priced at the old terms does not land after a change.
+`--throughput` is bytes a second and `--storage` bytes a block.
+`--hashrate` is the hash rate promised to each chain; without it the seller
+promises 80% of what its miner measures over its first minute (blocks come
+at random, so a day's work falls short of the whole rate about half the
+time), and keeps that promise until the flag changes it. With
+`--max-chains <n>` the offer sells renewals only while `n` chains are leased,
+and new ones again once a lease ends; a few more may land before the change
+does. A buyer pays the price for the chain it leases alone, which must be a
+direct child of one of the offer's `under` chains: running every chain above
+it is the host's cost, recovered through its price. The offer sells under the
+market's parent and each `--under <path>` (repeat it). The seller keeps each
+of them hosted (in its fragment, below); the offer lists only those its node
+serves, and is closed while it serves none. Leaving a parent out of
+`--under` stops new leases and renewals under it; what is paid runs to its
+end. A lease asserts the offer's text unchanged, so one priced at the old
+terms does not land after a change.
 
 **Funding.** The key needs market coin for its offer and its close (two
 fees). The miner pays the sponsor's key the blocks it makes, so beside the
@@ -112,32 +109,40 @@ moves nothing if any sponsor already answers on `--sponsor-port` (it could
 sign with the same key), and says so. With `--node`, or once its offer is
 out, it only says what to send, earn or sweep.
 
-**Orders.** Each pass, at the market's tip, the seller reads its orders and
-judges them as every reader does (`client/verdict.mjs`): an order is owed at
-once, from the block it landed in, for the periods it paid for, or void.
-For each owed chain the seller lists the chain and every
-chain above it (but Nexus) in its fragment of the node's configuration
-(below), then launches the chain from the genesis the order carries
-(`host/launch.mjs`): it pins the genesis's Volumes and policy modules on the
-node (`POST /pins`) and submits the genesis block with the child-only proofs
-the buyer mined (`POST /child-blocks`), each pass until the node weighs it.
+**Leases.** Each pass, at the market's tip, the seller reads its leases
+(`lease/<seller>/<path>`: the genesis, the market block it is paid until, the
+buyer, the hash rate promised). For each one it lists the chain and every chain above it (but Nexus)
+in its fragment of the node's configuration (below), and launches the chain
+from the genesis its buyer left on the market (`host/leases.mjs`): it keeps
+its own copy (`<root>/hearth/genesis-<market>/`), pins the genesis's Volumes
+and policy modules on the node (`POST /pins`), and submits the genesis block
+with the child-only proofs the buyer mined (`POST /child-blocks`), each pass
+until the node weighs it. It then deletes what the buyer left, and the lease
+once it has ended.
 
-**Status.** Each pass prints both keys' balances on the market, the
-seller's orders and renewals by verdict, the coin other buyers paid for
-hosting it owes (`earned`: owed orders and their renewals; void orders and
-the seller's own count for nothing), the chains it owes hosting to and
-until which market block, and the storage its sponsor has pinned against
-its budget (its `GET /terms`; not read with `--node`, whose sponsor runs
-beside the remote node). `hearth status` prints the same once, with a
-deadline on every read: it never waits for a sync, and says `market not
-synced (height X of Y)` instead.
+**A chain is dropped, with its data, 20 market blocks after its lease is
+gone**, so a short reorganization of the market costs nobody a chain. When
+the market settles on another buyer's lease for a path it already runs, or
+another chain has led there for 20 blocks, it drops that chain and launches
+the leased one, once: if other nodes serve a heavier chain there, that chain
+comes back, and the seller says so.
+
+**Status.** Each pass prints both keys' balances on the market, what the
+offer sells now, the chains it is paid to host and until which market block,
+what each got in the last day against its promise (every ten minutes), and
+the storage its sponsor has pinned against its budget (its `GET /terms`;
+not read with `--node`, whose sponsor runs beside the remote node). `hearth
+status` prints the same once, with a deadline on every read: it never waits
+for a sync, and says `market not synced (height X of Y)` instead.
 
 **Blocks.** The seller mines every chain the node hosts, all the time
 (`host/pace.mjs`): each batch asks the node for a template paying every
 level to the sponsor's key, searches it, and submits each hit. One hash
 makes a block on every carried chain whose target it clears, so each chain
 gets all of the seller's hash rate, and its difficulty settles where that
-rate makes its blocks on time. It logs the hash rate it measures each
+rate makes its blocks on time. It looks for no block easier than a
+twentieth of a second of its hashing, so a chain with next to no difficulty costs the
+others little. It logs the hash rate it measures each
 minute.
 
 **Rewards.** The block rewards accumulate in the sponsor's key, on every
@@ -209,9 +214,10 @@ under another service, load only the seller's.
 npx @hearthnet/hearth stop [--now]
 ```
 
-deletes every offer of the key, once the market is synced, so no order
-lands on it again; orders already in a block are owed. It waits (up to ten
-market blocks) for the deletion to land, and says which chains have paid
+deletes the key's offer, once the market is synced, so no lease starts or
+renews on it again; those already in a block run to their end. It waits (up
+to ten market blocks) for the deletion to land, sending it again, a coin
+dearer, while another write waits for the same block, and says which chains have paid
 time left and when the last ends. The seller keeps running, closing: it
 writes no offer, and keeps hosting, mining and sponsoring each chain with
 paid time until that ends; then it deletes its fragment and exits. The pid
@@ -245,10 +251,29 @@ for a backoff.
 
 ## Checking a host
 
-An offer's `hashrate` is only a claim. Its `blocks` line names the address
-its blocks pay, so a buyer reads what a host's blocks did on its own node:
-`creditedHashrate` in `client/mining.mjs` sums the work (2^256 / (target + 1)
-a block) each address is credited on a chain.
+A buyer pays for a result: its chain gets the hash rate its lease names,
+whoever mines it. `deliveredHashrate` in `client/leases.mjs` reads that from
+the chain's own blocks over the last day (at most 200 on the page, 500 in
+`hearth status`), up to now, so a chain nobody mines falls behind: a block
+at `target` stands for 2^256 / (target + 1) hashes.
+
+`promiseState` says what that means, the same way on the page and in
+`hearth status`. Blocks come at random, so a chain is short of its promise
+only when it is further below than bad luck explains (`rate × (1 + 2/√n +
+2/n)` still under it, from `n` blocks), and the promise is kept only from 30
+blocks or more. A new chain starts at almost no difficulty, which climbs
+under 1% a block, so it is warming up while its blocks come over four times
+as fast as its spec says, for its first day at most.
+
+Nothing enforces the promise: the market sees no other chain's work, and no
+policy can hold a payment back. A buyer that is let down does not renew, and
+anyone can check a host before leasing from it. Its record is the chains it
+runs **now**: it deletes a chain when its lease ends, so past failures leave
+nothing to read, and a short record means unknown, not good. The page checks
+up to three of a host's chains, picked at random, and any other when asked,
+as the nodes serving them give their blocks: it cannot check that work was
+done for them, so a good record is a sign, not proof;
+it does not pick a host for a buyer when it found one of its chains short.
 
 ## Burns
 
@@ -285,7 +310,7 @@ land only once.
 
 ### Selling the coin you earn
 
-Hosting earns the market's coin (Hearth coin): orders pay the seller's key,
+Hosting earns the market's coin (Hearth coin): leases pay the seller's key,
 and blocks pay its sponsor's key (`hearth sweep` moves that to the seller's).
 Spend it on hosting or storage, or sell it on the chains' own exchange, where
 buyers find it on the app's Buy coin page.
@@ -296,7 +321,7 @@ npx @hearthnet/hearth sell-coin 300000 --price 3000 [--float 100]
 
 `hearth sell-coin <coin> --price <parent coin>` locks `<coin>` of the seller
 key's market coin as a deposit demanding `<parent coin>` on the
-market's parent (Nexus/testnet for the default market), for all of it. It
+market's parent (Nexus for the default market), for all of it. It
 checks every amount, and refuses to leave the key less than `--float` for its
 fees, before it signs. Like `hearth sweep`, it refuses while the seller or
 a sponsor on `--sponsor-port` runs. A retry that finds an open
@@ -320,72 +345,61 @@ nobody holds the payment in between, and there is no exchange to trust.
 Where a fee sponsor pays out the parent's coin, it can
 also be earned with the device's processor.
 
-**Records.** The policy (`policy/src/lib.rs`) filters keys and coin, and
-reads one value: the offer an order asserts. It refuses an order unless
-that offer parses (the lines above), the order's path is a direct child of
-one of its `under` chains, and `<paid>` is at least its `price`.
+**Leases (v4).** The state says who is owed what; there is nothing to
+judge. The policy (`policy-v4/src/lib.rs`):
 
-| Key | Written by | Value (read off chain) |
+| Key | Written by | Value |
 |---|---|---|
-| `offer/<host>/<id>` | the host: written, changed in place, deleted to close | the lines above |
-| `order/<host>/<id>/<payer>/<n>/<paid>/<path>` | the payer, once; pays the host `<paid>` and asserts the offer unchanged in the same transaction | the genesis as the buyer minted it (its CID, its Volumes and policy modules, and its child-only proofs), or `renew <genesis CID>` to pay for more time on that genesis |
+| `offer/<host>` | the host. Others may only assert it, beside a lease that pays the host | the lines above |
+| `lease/<host>/<path>` | started by its buyer where there is none, the last has ended, or the last one's buyer signs it away; renewed by anyone (the same genesis, buyer and needs, a later end); removed by its buyer, or by anyone once ended | `<genesis CID> <until> <buyer> <hashrate> <throughput> <storage>`: the hash rate promised, and what the chain needs, none above the offer's |
+| `genesis/<host>/<path>` | the lease's buyer, right after a write of that lease, replacing what is there; deleted by the host | the genesis as the buyer minted it, up to 480,000 bytes of printable ASCII |
 
-**Verdicts** (`client/verdict.mjs`, the same module in the host and the
-page), final once the order is in a block, at the offer's terms in that
-block:
+A start pays the offer's price for each period, whole ones and at least
+one, from its block to `until`; a renewal, from the lease's end. Two buyers
+of one path write one key, so the second never lands and pays nothing.
+Landing late buys less time for the same coin: past the lease's end, none.
+A renewal at a higher hash rate pays for it from now on, over all the time
+left; only the buyer takes a lower one. A renewal both buyers sign hands the
+lease on, its time kept. A buyer who puts another genesis in its own live
+lease pays from now, and the time left is not carried over; it may do so at
+a host that sells renewals only.
 
-- **void**: a path that is not under Nexus or is the market or a chain
-  above it; a genesis that does not check out (its Volumes not exactly its
-  own, a spec out of range, or proofs that do not prove this block at this
-  path); a spec (the genesis's, or for a renewal the genesis it renews)
-  above the offer's `throughput` (`maxBlockSize × 1000 > throughput ×
-  targetBlockTime`, the block time in ms, so nothing rounds) or `storage`
-  (`maxStateGrowth > storage`); another genesis landing at that host (any
-  of its offers) and path while the genesis holding it there is still paid
-  for; a renewal naming another genesis than the one holding the path at
-  that host when it lands; an order that cannot be judged is void, never
-  the rest. The price and the parent need no verdict: the policy refused
-  any order wrong in either;
-- **owed**: from the block it landed in, for `floor(paid / price)` periods
-  of `period` market blocks; renewals add time from where it ends.
+The policy does not read the genesis: `startLease` checks it, and the host's
+limits, before the buyer signs, and the host runs only a genesis that is one
+for that path and needs no more than its lease says. A leased chain's name is
+up to 64 letters, digits, `-`, `_` and `.` (not first), an offer up to 2,048
+bytes, and in a transaction an offer comes before its leases and a genesis
+right after its lease: so one pass checks any transaction (a third of a
+second for the worst 1 MB found, under the engine Lattice runs).
 
 The market records only what each seller is paid to run. Which genesis
-holds a path is the chains' to decide (its work), not the market's. A buyer
-may also commit the genesis to the parent chain to secure the name; the app
-does not build that commitment yet.
+holds a path is the chains' to decide (its work), not the market's: a lease
+buys hosting, not the name. Committing the genesis on the parent chain does
+not hold it either: a commitment weighs nothing (Lattice spec 6.3).
 
-`chain/spec-v3-testnet.json` and `chain/policy-v3.wasm` make the v3
-market, the spec naming the module by its own CID;
-`chain/market-v3-testnet.json` holds its path, genesis and module CID.
-`chain/policy-v31.wasm` is this repo's build of `policy/src`, and
-`chain/spec-v31-testnet.json` the v3.1 market's spec naming it: the v3
-spec but for its policy, minted at `Nexus/testnet/hearth-87e175`;
-`chain/market-v31-testnet.json` holds its path, genesis and module CID,
-which `TESTNET_MARKET` names.
+`chain/spec-v4.json` is the market's spec, naming `chain/policy-v4.wasm`
+(this repo's build of `policy-v4/src`; `policy-v4/check.sh` rebuilds it to
+the same bytes in any folder) by its own CID; `chain/market.json` holds its
+path, genesis and module CID, which `HEARTH_MARKET` names. The `v3` and
+`v31` files are the markets before it.
 
 **Hosts** run `host/sell-hosting.mjs` (what `hearth sell` runs) as a client
 of a node's operator API. Its own fragment of the node's configuration,
 `hostmarket` (`config.d/hostmarket.json`), lists the market, every chain
-it sells under and every chain it owes, with the chains above each, written with one
-`PUT /config/fragments/hostmarket` sent with the version it read. A lapsed
-chain is left out: the node stops it unless another layer (the operator's,
-the deploy's) lists it, and what it stored stays, but for the genesis pins
-no owed chain needs, which the seller unpins (`DELETE /pins/<cid>`): only
-those its launches made, recorded in `launch-pins-<market>.json` beside
-its key, and none while a chain it hosts has an order not judged yet
-(such a chain stays listed). One node runs one seller: a seller's
-unpinning knows only its own launches. The seller pushes the paid genesis
-and keeps the path hosted; when another genesis takes a path over at the
-host, it is pushed too. Which chain wins at the path is Lattice's fork
-choice: a buyer who wants the path exclusively commits its genesis in the
-parent chain. The node never restarts
-for it.
+it sells under and every chain leased from it, with the chains above each, written with one
+`PUT /config/fragments/hostmarket` sent with the version it read. A chain
+whose lease ended is left out: the node stops it and deletes its data unless
+another layer (the operator's, the deploy's) lists it, and the seller unpins
+the genesis pins no lease needs (`DELETE /pins/<cid>`): only those its
+launches made, recorded in `launch-pins-<market>.json` beside its key. One node runs one seller: a seller's
+unpinning knows only its own launches. Which chain wins at a path is
+Lattice's fork choice. The node never restarts for it.
 
 Beside the node (loopback and its cookie):
 
 ```
-node host/sell-hosting.mjs --root /var/lib/lattice --market Nexus/testnet/hearth-87e175 \
-  --key host.json [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--hashrate <n>] --lattice /usr/local/bin/lattice \
+node host/sell-hosting.mjs --root /var/lib/lattice --market <path> \
+  --key host.json [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--max-chains <n>] --lattice /usr/local/bin/lattice \
   [--sponsor-bin lattice-sponsor] [--sponsor-port 8650] [--sponsor-url https://host.example/sponsor] [--storage-rate 10240]
 ```
 
@@ -394,7 +408,7 @@ in its configuration) with a token made for it:
 
 ```
 node host/sell-hosting.mjs --node http://10.0.0.5:8090 --token-file seller.token \
-  --market Nexus/testnet/hearth-87e175 --key host.json
+  --market <path> --key host.json
 ```
 
 Of the node's operator API, the seller uses `GET /config`,
@@ -423,9 +437,11 @@ host stores rather than relays; a record of past uptime.
 cd policy && cargo test --lib && RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$PWD=/hearth/policy" \
   cargo build --release --target wasm32-unknown-unknown && cp target/wasm32-unknown-unknown/release/hostmarket_policy.wasm ../chain/policy-v31.wasm
 policy/check.sh                                                        # chain/policy-v31.wasm is this build of policy/src
-npm test                                                               # verdicts, hearth sell, the miner, launch, earn, burns, sell-coin, the committed policy module
-LATTICE=<lattice-node>/.build/debug/lattice SPONSOR=<lattice-sponsor>/.build/debug/lattice-sponsor \
-  node test/e2e-seller.mjs                                             # hearth sell mines, writes its offer and sponsors; hearth stop
+(cd policy-v4 && cargo test --lib) && policy-v4/check.sh               # the v4 policy on a model chain, and chain/policy-v4.wasm its build
+npm test                                                               # leases, the page's launch and records, hearth sell, the miner, launch, earn, burns, sell-coin, the committed policy module
+LATTICE=<dir>/lattice SPONSOR=<lattice-sponsor> node test/e2e-seller.mjs  # hearth sell, a lease, a kill and restart, hearth stop
+LATTICE=<dir>/lattice [SPLIT=bob] node test/e2e-leases.mjs                # two mining nodes: a race, a split, an ended lease
+LATTICE=<dir>/lattice PLAYWRIGHT=<playwright/index.mjs> node test/e2e-app.mjs  # the page in a browser: two hosts' records, a launch, a renewal (KEEP=1 leaves it up)
 ```
 
 `vendor/` holds two builds of lattice-sdk at commit `258dc92`.

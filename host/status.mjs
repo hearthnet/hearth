@@ -1,59 +1,28 @@
 // What the seller reports each pass and `hearth status` prints once: both
-// keys' balances, its orders and what they paid, the chains it owes, and
-// the storage its sponsor has pinned against its budget (its `/terms`).
-import { byLanding, judge } from "../client/verdict.mjs";
-import { parseOrderValue } from "../client/records.mjs";
+// keys' balances, the chains it is paid to run, and the storage its sponsor
+// has pinned against its budget (its `/terms`).
+import { deliveredHashrate, promiseState } from "../client/leases.mjs";
+import { formatRate } from "../client/mining.mjs";
 import { formatBytes } from "./hearth.mjs";
 
+/** The host `self`'s live leases in `m` (`leaseMarket`): each path → the market block it is paid until. */
+export const paidChains = (m, self) => new Map(m.leases.filter((l) => l.host === self && l.live).map((l) => [l.path, l.until]));
+
 /**
- * This seller's orders on the market `market` read `m`, judged as every
- * reader judges them: `{ mine, verdicts, owed, until, unsure, released,
- * counts, earned }`, `owed` mapping each chain owed now to the genesis the
- * first owed order there carries (`{ cid, volumes, modules, proofs }`, as
- * `parseOrderValue` reads it), `unsure` the paths with an order that could
- * not be judged (it may be owed), `released` the Volumes and modules of
- * chains no longer owed that no chain owed now needs (none while a path in
- * `hosted`, those the seller hosts now, is unsure): what to unpin.
+ * What each chain the host `self` is paid to run got in the last day
+ * against what it was promised: a line each. `n` is a reader of a node
+ * running them.
  */
-export async function judgeOwn({ sdk, m, self, market, hosted = [] }) {
-  const mine = m.orders.filter((o) => o.host === self).sort(byLanding);
-  const verdicts = judge({ sdk, height: m.height, orders: mine, market });
-  const owed = new Map(), until = new Map(), kept = new Set(), ended = new Set();
-  for (const o of mine) {
-    const v = verdicts.get(o.key);
-    if (v.kind !== "owed") continue;
-    for (const cid of v.pins) (v.active ? kept : ended).add(cid);
-    if (v.active && !owed.has(o.path)) {
-      const value = parseOrderValue(o.value);
-      owed.set(o.path, { cid: value.genesis, volumes: value.volumes, modules: value.modules, proofs: value.proofs });
-      until.set(o.path, v.until);
-    }
+export async function promiseLines({ n, m, self }) {
+  const lines = [];
+  for (const l of m.leases.filter((x) => x.host === self && x.live)) {
+    const got = await deliveredHashrate(n, l.path, { genesis: l.genesis }).catch((e) => ({ error: e.message }));
+    const state = got.error ? undefined : promiseState(got, l.hashrate);
+    lines.push(`${l.path}: promised ${formatRate(l.hashrate)}, ` + (got.error ? `not read (${got.error})`
+      : got.rate === undefined ? "no blocks to tell by yet"
+      : `got ${formatRate(got.rate)}${{ short: ": SHORT of the promise, and its buyer sees it", warming: ", still warming up: its difficulty is catching up", few: `, from ${got.blocks} blocks: too few to tell`, kept: "" }[state]}`));
   }
-  const counts = {};
-  for (const v of verdicts.values()) counts[v.kind] = (counts[v.kind] ?? 0) + 1;
-  const unsure = [...new Set(mine.filter((o) => verdicts.get(o.key).reason?.startsWith("the order could not be judged")).map((o) => o.path))];
-  // Nothing is released while a chain it hosts has an order that may be owed.
-  const released = unsure.some((p) => hosted.includes(p)) ? [] : [...ended].filter((cid) => !kept.has(cid));
-  return { mine, verdicts, owed, until, unsure, released, counts, earned: earnings({ self, mine, verdicts }) };
-}
-
-/**
- * The chains the seller lists this pass: every path owed now (`owed`,
- * `judgeOwn`), and each it hosts now (`hosted`) that is `unsure`
- * (`judgeOwn`): only a lapse or a void drops a chain, never an order that
- * could not be judged.
- */
-export function hostingList({ owed, unsure, hosted }) {
-  return [...new Set([...owed.keys(), ...unsure.filter((p) => hosted.includes(p))])];
-}
-
-/**
- * What other buyers paid this seller: its owed orders and the renewals that
- * bought time on them. Void orders, and the seller's own, do not count: the
- * coin of a void order is the buyer's loss, not a sale.
- */
-export function earnings({ self, mine, verdicts }) {
-  return mine.filter((o) => o.payer !== self && ["owed", "renewal"].includes(verdicts.get(o.key)?.kind)).reduce((sum, o) => sum + o.paid, 0n);
+  return lines;
 }
 
 /** The report's storage line with a remote node (`--node`). */
@@ -61,17 +30,17 @@ export const REMOTE_STORAGE = "storage: not read with --node (the sponsor runs b
 
 /**
  * The report's lines: `seller` and `sponsor` are `{ address, balance }` on
- * the market; `earned` as `earnings` counts it; `until`
- * names each chain owed now and the market block its paid time ends;
- * `storage` is the sponsor's `{ budget, stored, held }` (`sponsorStorage`),
- * undefined when it reports none, or a line saying why it was not read.
+ * the market; `paid` as `paidChains` gives it; `sells` what its offer takes
+ * now (undefined: none is on sale); `storage` the sponsor's `{ budget,
+ * stored, held }` (`sponsorStorage`), undefined when it reports none, or a
+ * line saying why it was not read.
  */
-export function report({ market, height, seller, sponsor, mine, counts, until, earned, storage }) {
-  const owes = [...until].map(([path, end]) => `${path} (to market block ${end})`);
+export function report({ market, height, seller, sponsor, paid, sells, storage }) {
+  const chains = [...paid].map(([path, end]) => `${path} (to market block ${end})`);
   return [
     `market ${market} at block ${height}: the seller's key ${seller.address} holds ${seller.balance}; the sponsor's key ${sponsor.address} holds ${sponsor.balance} (its block rewards)`,
-    `${mine.length} orders and renewals ${JSON.stringify(counts)}: earned ${earned} coin from buyers`,
-    `owes hosting to ${owes.length ? owes.join(", ") : "no chain now"}`,
+    sells === "new" ? "its offer takes new chains and renewals" : sells === "renewals" ? "its offer takes renewals only" : "it has no offer on sale",
+    `paid to host ${chains.length ? `${chains.length}: ${chains.join(", ")}` : "no chain now"}`,
     typeof storage === "string" ? storage : storage
       ? `storage pinned by the sponsor: ${formatBytes(storage.stored, true)} of its ${formatBytes(storage.budget, true)} budget, ${formatBytes(storage.held, true)} held for uploads being paid, `
         + `${formatBytes(Math.max(0, storage.budget - storage.stored - storage.held), true)} left`

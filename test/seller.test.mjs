@@ -6,7 +6,8 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import * as sdk from "../vendor/lattice-sdk.js";
 import { moduleCID, parseGenesis } from "../client/records.mjs";
-import { MARKET_POLICY, TESTNET_MARKET, marketMismatch } from "../client/market.mjs";
+import { HEARTH_MARKET } from "../client/market.mjs";
+import { LEASE_POLICY, leaseMismatch } from "../client/leases.mjs";
 import { DEFAULT_MARKET, unservedParents, markClosing, markReopen, nodeVersion, sellerChains, sellerFiles, sponsorBooks, startsReopened, sweep, sweepReserve, syncProgress } from "../host/hearth.mjs";
 import { miner } from "../host/pace.mjs";
 import { launch } from "../host/launch.mjs";
@@ -40,7 +41,7 @@ test("the miner mines every chain the node hosts, every level paying the sponsor
       requests.push(JSON.parse(body));
       const workID = `w${n++}`;
       return json(res, { workID, prefixHex: createHash("sha256").update(workID).digest("hex"), searchTarget: `0x${MAX.toString(16)}`,
-        chains: hosted.map((p) => ({ chainPath: p.split("/"), target: `0x${(p.endsWith("app") ? MAX : 0n).toString(16)}`, height: "3" })) });
+        chains: hosted.map((p) => ({ chainPath: p.split("/"), target: `0x${(p.endsWith("app") ? MAX : 0n).toString(16)}`, height: String(3 + work.length) })) });
     }
     if (url.pathname === "/mining/work") { work.push(JSON.parse(body)); return json(res, { disposition: "childOnly" }); }
     json(res, {}, 404);
@@ -55,6 +56,30 @@ test("the miner mines every chain the node hosts, every level paying the sponsor
   assert.deepEqual(work.slice(0, 3).map((w) => w.workID), ["w0", "w1", "w2"], "one hit a template");
   assert.ok(lines.includes("mined Nexus/testnet/app@3: childOnly"), lines.join("\n"));
   assert.equal(m.rate(), 0, "no rate before its first minute");
+});
+
+test("right after a block the node may still give its height: the miner makes no second one there, and goes on with the other chains", async () => {
+  // `fast` clears every hash and `slow` one in 2,000; the node takes `fast`'s blocks only after 5 more templates.
+  const work = []; let n = 0, height = 1, behind = 0;
+  const node = await listen((req, res, body) => {
+    const url = new URL(req.url, "http://x");
+    if (url.pathname === "/config") return json(res, { status: { chains: [{ path: "Nexus/fast", actual: "hosted" }, { path: "Nexus/slow", actual: "hosted" }] } });
+    if (url.pathname === "/mining/templates") {
+      if (behind && --behind === 0) height++;
+      const prefix = createHash("sha256").update(`w${n++}`).digest();
+      return json(res, { workID: `${height}:${prefix.toString("hex")}`, prefixHex: prefix.toString("hex"), searchTarget: `0x${MAX.toString(16)}`,
+        chains: [["fast", MAX, height], ["slow", MAX / 2000n, 100 + work.filter((w) => w.slow).length]].map(([c, target, h]) => ({ chainPath: ["Nexus", c], target: `0x${target.toString(16)}`, height: String(h) })) });
+    }
+    const { workID, nonce } = JSON.parse(body), [h, prefix] = workID.split(":"), be = Buffer.alloc(8); be.writeBigUInt64BE(BigInt(nonce));
+    const slow = BigInt(`0x${createHash("sha256").update(Buffer.from(prefix, "hex")).update(be).digest("hex")}`) <= MAX / 2000n;
+    work.push({ fast: h, slow }); behind ||= 6; json(res, { disposition: "childOnly" });
+  });
+  const m = miner({ rpc: node.url, fetchImpl: (...x) => fetch(...x), to: PAYS, log: () => {}, batch: 1000n, idle: 20 });
+  while (work.length < 20) await new Promise((r) => setTimeout(r, 10));
+  m.stop(); await m.done; node.close();
+  const alone = work.filter((w) => !w.slow).map((w) => w.fast);
+  assert.equal(new Set(alone).size, alone.length, "no height of the fast chain made twice for its own sake");
+  assert.ok(work.some((w) => w.slow), "the slow chain's hits still count meanwhile");
 });
 
 test("with no chain in its template yet, the miner says so and waits", async () => {
@@ -103,10 +128,10 @@ test("launch: pins every Volume and module of the genesis, then submits the gene
 });
 
 test("the fragment lists the market, every owed chain and every parent it sells under, each with the chains above it, never Nexus", () => {
-  assert.deepEqual(sellerChains({ market: DEFAULT_MARKET }), ["Nexus/testnet", DEFAULT_MARKET]);
+  assert.deepEqual(sellerChains({ market: DEFAULT_MARKET }), [DEFAULT_MARKET]); assert.deepEqual(sellerChains({ market: "Nexus/testnet/m" }), ["Nexus/testnet", "Nexus/testnet/m"]);
   assert.deepEqual(sellerChains({ market: DEFAULT_MARKET, owed: ["Nexus/other/deep/app", "Nexus/b", "Nexus/testnet/a"] }),
-    ["Nexus/b", "Nexus/other", "Nexus/testnet", "Nexus/other/deep", "Nexus/testnet/a", DEFAULT_MARKET, "Nexus/other/deep/app"], "any path, its ancestors first");
-  assert.deepEqual(sellerChains({ market: DEFAULT_MARKET, under: ["Nexus", "Nexus/x/y"] }), ["Nexus/testnet", "Nexus/x", DEFAULT_MARKET, "Nexus/x/y"], "the parents it sells under stay hosted");
+    ["Nexus/b", DEFAULT_MARKET, "Nexus/other", "Nexus/testnet", "Nexus/other/deep", "Nexus/testnet/a", "Nexus/other/deep/app"], "any path, its ancestors first");
+  assert.deepEqual(sellerChains({ market: DEFAULT_MARKET, under: ["Nexus", "Nexus/x/y"] }), [DEFAULT_MARKET, "Nexus/x", "Nexus/x/y"], "the parents it sells under stay hosted");
 });
 
 test("the seller lists no parent its node does not serve", async () => {
@@ -134,40 +159,31 @@ test("the node gates: GET /config says which layer lists each chain (Lattice 4.0
   assert.equal(syncProgress({ height: "0" }).synced, false);
 });
 
-test("chain/spec.json names chain/policy.wasm by its own CID, the module the old market (chain/market.json) runs", () => {
+test("chain/spec.json names chain/policy.wasm by its own CID, the devnet market's module", () => {
   const spec = JSON.parse(readFileSync(new URL("../chain/spec.json", import.meta.url), "utf8"));
   const cid = moduleCID(sdk, readFileSync(new URL("../chain/policy.wasm", import.meta.url)).toString("base64"));
   assert.deepEqual(spec.wasmPolicies.map((p) => p.moduleCID), [cid]);
-  assert.equal(JSON.parse(readFileSync(new URL("../chain/market.json", import.meta.url), "utf8")).moduleCID, cid);
 });
 
-test("the default market is the v3.1 market on testnet, whose spec names chain/policy-v31.wasm by its own CID", () => {
-  const market = JSON.parse(readFileSync(new URL("../chain/market-v31-testnet.json", import.meta.url), "utf8"));
-  const spec = JSON.parse(readFileSync(new URL("../chain/spec-v31-testnet.json", import.meta.url), "utf8"));
-  assert.deepEqual(TESTNET_MARKET, { path: market.path, genesis: market.genesis });
-  assert.equal(market.path, DEFAULT_MARKET);
-  assert.equal(market.moduleCID, MARKET_POLICY, "the market runs chain/policy-v31.wasm");
-  assert.deepEqual(spec.wasmPolicies.map((p) => p.moduleCID), [market.moduleCID]);
+test("the default market is Nexus/hearth (chain/market.json), on chain/policy-v4.wasm by its own CID", () => {
+  const market = JSON.parse(readFileSync(new URL("../chain/market.json", import.meta.url), "utf8"));
+  assert.deepEqual(HEARTH_MARKET, { path: market.path, genesis: market.genesis }); assert.equal(market.path, DEFAULT_MARKET); assert.equal(market.moduleCID, LEASE_POLICY);
 });
 
-test("the default market's genesis, as lattice-node minted it, is chain/spec-v31-testnet.json with chain/policy-v31.wasm", () => {
-  const minted = JSON.parse(readFileSync(new URL("./fixtures/genesis-testnet-hearth-v31.json", import.meta.url), "utf8"));
-  const spec = JSON.parse(readFileSync(new URL("../chain/spec-v31-testnet.json", import.meta.url), "utf8"));
-  const module = readFileSync(new URL("../chain/policy-v31.wasm", import.meta.url)).toString("base64");
-  const g = parseGenesis(sdk, { ...minted, modules: { [MARKET_POLICY]: module }, proofs: [] }, TESTNET_MARKET.path);
-  assert.equal(g.error, undefined);
-  assert.equal(g.cid, TESTNET_MARKET.genesis);
-  assert.equal(marketMismatch(g.spec, TESTNET_MARKET.path), undefined);
-  const plain = (v) => JSON.parse(JSON.stringify(v, (_, x) => (typeof x === "bigint" ? Number(x) : x)));
-  assert.deepEqual(plain(g.spec), spec);
+test("the default market's genesis, as lattice-node minted it, is chain/spec-v4.json, its premine to the account it names", () => {
+  // The block and its Volumes as the market's nodes serve them, by CID.
+  const minted = JSON.parse(readFileSync(new URL("./fixtures/genesis-hearth-v4.json", import.meta.url), "utf8")), volume = (cid) => sdk.decodeVolumeArchive(cid, Buffer.from(minted.volumes[cid], "base64"));
+  assert.equal(minted.genesis, HEARTH_MARKET.genesis);
+  const block = sdk.decodeCanonicalBlock(volume(minted.genesis).entries.find((e) => e.cid === minted.genesis).bytes); assert.equal(block.height, 0n);
+  const entries = Object.keys(minted.volumes).flatMap((cid) => volume(cid).entries), spec = sdk.decodeDagCbor(entries.find((e) => e.cid === block.specCID).bytes);
+  assert.deepEqual(JSON.parse(JSON.stringify(spec, (_, x) => (typeof x === "bigint" ? Number(x) : x))), JSON.parse(readFileSync(new URL("../chain/spec-v4.json", import.meta.url), "utf8")));
 });
 
-test("this version refuses any market whose policy is not the v3.1 one: the v3 market, mainnet's, none", () => {
-  const spec = (name) => JSON.parse(readFileSync(new URL(`../chain/${name}`, import.meta.url), "utf8"));
-  assert.equal(marketMismatch(spec("spec-v31-testnet.json"), "Nexus/testnet/hearth-x"), undefined);
-  for (const [why, s] of [["v3", spec("spec-v3-testnet.json")], ["mainnet", spec("spec.json")], ["none", { ...spec("spec-v31-testnet.json"), wasmPolicies: [] }],
-    ["another beside it", { ...spec("spec-v31-testnet.json"), wasmPolicies: [...spec("spec-v31-testnet.json").wasmPolicies, ...spec("spec.json").wasmPolicies] }], ["unread", undefined]]) {
-    assert.match(marketMismatch(s, DEFAULT_MARKET), /does not run the v3\.1 market policy .* does nothing on it/, why);
+test("this version refuses any market whose policy is not exactly the v4 one", () => {
+  const spec = (name) => JSON.parse(readFileSync(new URL(`../chain/${name}`, import.meta.url), "utf8")), v4 = spec("spec-v4.json");
+  assert.equal(leaseMismatch(v4, DEFAULT_MARKET), undefined);
+  for (const [why, s] of [["v3.1", spec("spec-v31-testnet.json")], ["none", { ...v4, wasmPolicies: [] }], ["another beside it", { ...v4, wasmPolicies: [...v4.wasmPolicies, ...spec("spec.json").wasmPolicies] }], ["unread", undefined]]) {
+    assert.match(leaseMismatch(s, DEFAULT_MARKET), /does not run the v4 market policy .* does nothing on it/, why);
   }
 });
 
@@ -251,4 +267,30 @@ test("sweep leaves the float, the sponsor's holds and fund deposits, and refuses
   assert.deepEqual([done.amount, done.reserve], [1000n - 145n - 1n, 145n]);
   assert.equal(sent.length, 1);
   assert.equal(await sweep({ sdk, node: "http://127.0.0.1:1", fetchImpl: node(4n, 146n), privateKey: key, to: HOST, chain: "M", float: 100n, ...books }), undefined, "nothing above the reserve and fee");
+});
+
+test("a chain with next to no difficulty does not take the machine from the others", async () => {
+  // Alone at first, then beside one every hash makes a block of; the node takes 3 ms to answer, and heeds minimumWork.
+  const rate = async (eve) => {
+    let n = 0, height = 1, blocks = 0, least = 0n;
+    const node = await listen((req, res, body) => setTimeout(() => {
+      const url = new URL(req.url, "http://x");
+      if (url.pathname === "/config") return json(res, { status: { chains: ["ann", ...(eve ? ["eve"] : [])].map((c) => ({ path: `Nexus/${c}`, actual: "hosted" })) } });
+      if (url.pathname === "/mining/templates") {
+        least = BigInt(JSON.parse(body).minimumWork?.find((w) => w.chainPath.join("/") === "Nexus/eve")?.work ?? 1);
+        const anns = MAX / (1n << 40n), prefix = createHash("sha256").update(`w${n++}`).digest("hex"), easiest = eve ? MAX / least : anns;
+        return json(res, { workID: prefix, prefixHex: prefix, searchTarget: `0x${easiest.toString(16)}`,
+          chains: [["ann", anns, 9], ...(eve ? [["eve", MAX, height]] : [])].map(([c, target, h]) => ({ chainPath: ["Nexus", c], target: `0x${target.toString(16)}`, height: String(h) })) });
+      }
+      height++; blocks++; json(res, { disposition: "childOnly" });
+    }, 3));
+    let hashes = 0; const began = Date.now(), fetchImpl = (...x) => fetch(...x);
+    const m = miner({ rpc: node.url, fetchImpl, to: PAYS, log: () => {}, batch: 1n << 18n, idle: 20 });
+    await new Promise((ok) => setTimeout(ok, 3000)); hashes = m.hashes(); const took = Date.now() - began;
+    m.stop(); await m.done; node.close();
+    return { rate: Number(hashes) / took, blocks };
+  };
+  const alone = await rate(false), beside = await rate(true);
+  assert.ok(beside.blocks > 2, "it still gets its blocks");
+  assert.ok(beside.rate > alone.rate * 0.6, `${Math.round(beside.rate)} against ${Math.round(alone.rate)} hashes a ms`);
 });

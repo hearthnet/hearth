@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Hearth's seller in one command:
 //
-//   npx @hearthnet/hearth sell [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--hashrate <n>]
+//   npx @hearthnet/hearth sell [--price 1000] [--period 1d] [--throughput 200000] [--storage 1000000] [--under <path>]... [--hashrate <n>] [--max-chains <n>]
 //
 // finds the Lattice node beside it (5.1.0 or newer), makes the seller's key
 // if there is none, and runs host/sell-hosting.mjs in the foreground, which
 // makes the node host the market, mines every chain it hosts, writes the
-// offer from its flags, hosts and launches the chains it owes, and runs the
+// offer from its flags, hosts and launches the chains leased from it, and runs the
 // host's sponsor. `--install` writes systemd user units (Linux) or launchd agents
 // (macOS) for the node and the seller, and prints the command that loads
 // them.
@@ -24,8 +24,8 @@
 //
 //   npx @hearthnet/hearth status
 //
-// prints, once, what the seller prints each pass: both keys' balances, its
-// orders, what they paid and what it owes, the storage pinned, its coin on
+// prints, once, what the seller prints each pass: both keys' balances, the
+// chains it is paid to host, the storage pinned, its coin on
 // sale and the market's cheapest coin on sale.
 //
 //   npx @hearthnet/hearth sell-coin 300000 --price 3000 [--float 100]
@@ -53,15 +53,17 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import * as sdk from "../vendor/lattice-sdk.js";
 import { keyFileJSON } from "../client/tx.mjs";
-import { marketMismatch, reader } from "../client/market.mjs";
+import { leaseMarket, leaseMismatch, parseTerms } from "../client/leases.mjs";
+import { reader } from "../client/market.mjs";
+import { isPath } from "../client/records.mjs";
 import { OWN_LIMIT, coinLines, exchangeOf, receiptsOf, sellCoin } from "../host/coin.mjs";
-import { DEFAULT_MARKET, DEFAULT_TERMS, WHY_SELL, offerTerms, DEFAULT_STORAGE_RATE, authedFetch, burn, burnChain, chainSync, checkRoot, checkSellFlags, ensureKey, findRoot,
-  installedSeller, nodeSecret, nodeVersion, markClosing, markReopen, onPath, sponsorBooks, operatorRPC, parseAmount, rpcPort,
+import { DEFAULT_MARKET, DEFAULT_TERMS, PROMISE_PERCENT, WHY_SELL, offerTerms, DEFAULT_STORAGE_RATE, authedFetch, burn, burnChain, chainSync, checkRoot, checkSellFlags, ensureKey, findRoot,
+  installedSeller, nodeSecret, nodeVersion, markClosing, markReopen, offerSent, onPath, sponsorBooks, operatorRPC, parseAmount, rpcPort,
   sellerFiles, serviceUnits, sweep, waitSynced } from "../host/hearth.mjs";
 import { sponsorAnswers, sponsorBinary, sponsorStorage, unpin } from "../host/sponsor.mjs";
 import { initManagedNode, installTools, keepManagedNode, managedRoot, nodeAnswers, runManagedNode, TUNNEL } from "../host/runtime.mjs";
 import { openTunnel, PUBLIC_READ_PORT, startProxy } from "../host/public.mjs";
-import { REMOTE_STORAGE, judgeOwn, report } from "../host/status.mjs";
+import { REMOTE_STORAGE, paidChains, promiseLines, report } from "../host/status.mjs";
 import { stop } from "../host/stop.mjs";
 import { miner } from "../host/pace.mjs";
 import { earn } from "../host/earn.mjs";
@@ -71,7 +73,7 @@ const { name, version } = JSON.parse(readFileSync(join(HERE, "../package.json"),
 const NODE = "[--root <node root> | --node <url> --token-file <file>] [--key <file>] [--lattice <path>]";
 const VERBS = {
   sell: `hearth sell [--price ${DEFAULT_TERMS.price}] [--period ${DEFAULT_TERMS.period}] [--throughput ${DEFAULT_TERMS.throughput}] [--storage ${DEFAULT_TERMS.storage}]
-                   [--under <path>]... [--hashrate <hashes/s>] [--id 1]
+                   [--under <path>]... [--hashrate <hashes/s>] [--max-chains <n>]
                    [--public | --key-only] [--market ${DEFAULT_MARKET}] ${NODE}
                    [--interval 30] [--fee <n>] [--once]
                    [--sponsor-bin <path>] [--sponsor-port 8650] [--sponsor-url <https url>]
@@ -99,9 +101,9 @@ try { parsed = parseArgs({
   options: {
     root: { type: "string" }, node: { type: "string" }, "token-file": { type: "string" },
     market: { type: "string", default: DEFAULT_MARKET }, key: { type: "string" },
-    id: { type: "string" }, public: { type: "boolean" }, "key-only": { type: "boolean" },
+    hashrate: { type: "string" }, "max-chains": { type: "string" }, public: { type: "boolean" }, "key-only": { type: "boolean" },
     lattice: { type: "string" }, interval: { type: "string", default: "30" }, "storage-budget": { type: "string" }, once: { type: "boolean", default: false }, fee: { type: "string" },
-    throughput: { type: "string" }, storage: { type: "string" }, period: { type: "string" }, hashrate: { type: "string" }, price: { type: "string" },
+    throughput: { type: "string" }, storage: { type: "string" }, period: { type: "string" }, price: { type: "string" },
     under: { type: "string", multiple: true },
     install: { type: "boolean", default: false }, resume: { type: "boolean", default: false }, float: { type: "string", default: "100" },
     burn: { type: "string" }, "burn-chain": { type: "string" }, chain: { type: "string" },
@@ -285,7 +287,9 @@ if (verb === "sweep") {
       + "Its offer stays on sale meanwhile (hearth stop would close it). The seller funds its first writes from the sponsor's key by itself.");
     const port = a["sponsor-port"] ?? "8650";
     if (await sponsorAnswers(port)) fail(`a sponsor answers on port ${port}: stop it before sweeping its key (it signs with the same key), or give --sponsor-port`);
-    const chain = burnChain(a.chain ?? a.market, a.market);
+    // Any chain this node hosts: the miner is paid on each, those leased too.
+    const chain = a.chain ?? a.market;
+    if (!isPath(chain) || !chain.startsWith("Nexus/") && chain !== "Nexus") fail(`--chain is a chain's path from Nexus, not ${chain}`);
     await nodeVersion(node, fetchImpl);
     await waitSynced(node, chain, { fetchImpl, label: chain === a.market ? "market" : chain });
     const float = BigInt(parseAmount(a.float, "--float"));
@@ -314,13 +318,13 @@ if (verb === "status") {
       process.exit(0);
     }
     const n = reader(sdk, node, { fetchImpl });
-    const m = await n.market(a.market);
-    const wrong = marketMismatch(await n.spec(a.market), a.market);
+    const wrong = leaseMismatch(await n.spec(a.market), a.market);
     if (wrong) fail(wrong);
-    const own = await judgeOwn({ sdk, m, self, market: a.market });
+    const m = await leaseMarket(sdk, n, a.market, { host: self });
     const [seller, sponsor] = await Promise.all([n.account(a.market, self), n.account(a.market, sponsorAddress)]);
     console.log(report({ market: a.market, height: m.height, seller: { address: self, balance: seller.balance }, sponsor: { address: sponsorAddress, balance: sponsor.balance },
-      ...own, storage: root ? await sponsorStorage(a["sponsor-port"] ?? "8650") : REMOTE_STORAGE }).join("\n"));
+      paid: paidChains(m, self), sells: parseTerms(m.offers.get(self))?.sells, storage: root ? await sponsorStorage(a["sponsor-port"] ?? "8650") : REMOTE_STORAGE }).join("\n"));
+    for (const line of await promiseLines({ n, m, self })) console.log(line);
     // The exchange: the seller's coin on sale, and the price it competes with.
     const { parent, directory } = exchangeOf(a.market);
     // Bounded reads: a page of the market's deposits for the cheapest, the seller's own by its key prefix.
@@ -363,7 +367,7 @@ if (verb === "stop") {
     const r = reader(sdk, node, { fetchImpl });
     let spec = await r.spec(a.market);
     if (!spec) { await waitSynced(node, a.market, { fetchImpl, label: "market" }); spec = await r.spec(a.market); }
-    const wrong = marketMismatch(spec, a.market);
+    const wrong = leaseMismatch(spec, a.market);
     if (wrong) fail(wrong);
     const files = sellerFiles({ root, key });
     let pid = runningSeller(files.pid);
@@ -403,11 +407,11 @@ if (verb === "stop") {
     // close lands, this one mines what the node hosts too, paying its sponsor.
     const sponsorKey = join(dirname(key), "sponsor.json");
     const mining = !pid && existsSync(sponsorKey) && miner({ rpc: node, fetchImpl, to: JSON.parse(readFileSync(sponsorKey, "utf8")).address, log: () => {} });
-    const done = await stop({ sdk, node, fetchImpl, rpc: operatorRPC(node, fetchImpl), privateKey, market: a.market, fee: a.fee, now: a.now, sellerRuns: !!pid })
+    const done = await stop({ sdk, node, fetchImpl, rpc: operatorRPC(node, fetchImpl), privateKey, market: a.market, fee: a.fee, now: a.now, sellerRuns: !!pid, pending: offerSent(files.offer).read })
       .finally(() => mining && mining.stop());
     const when = (h) => new Date(Date.now() + Number(h - done.height) * done.blockTime).toISOString().slice(0, 16).replace("T", " ");
-    if (done.closed.length) {
-      console.log(`closed ${done.closed.join(", ")} at market block ${done.height}: no order lands on it from then on; orders already in a block are owed`
+    if (done.closed) {
+      console.log(`closed the offer at market block ${done.height}: no lease starts or renews on it from then on; those already in a block run to their end`
         + (done.landed ? "" : " (not in a block yet: run hearth stop again to check)"));
     } else console.log("no offer of this key is on sale");
     const last = [...done.paid.values()].reduce((x, y) => (y > x ? y : x), 0n);
@@ -425,7 +429,7 @@ if (verb === "stop") {
         ? `${paidLine}: this node keeps hosting them (${done.kept.join(" ")}), but no seller is running to make their blocks. Start it as before with --resume added (or its service): it serves them until then, writes no offer, and exits.`
         : "nobody has paid time left");
     }
-    if (done.dropped.length) console.log(`no longer hosts: ${done.dropped.join(" ")} (what it stored stays)`);
+    if (done.dropped.length) console.log(`no longer hosts: ${done.dropped.join(" ")} (the node deletes what it stored for them, unless something else lists them)`);
   } catch (e) { fail(e.message); }
   process.exit(0);
 }
@@ -483,9 +487,9 @@ try {
     console.log(`public at ${tunnel.url}: the node's public read port, and its sponsor at /sponsor (a Cloudflare quick tunnel to this machine: a new URL each start)`);
   }
 
-  const t = { ...DEFAULT_TERMS, ...Object.fromEntries(["price", "period", "throughput", "storage", "hashrate"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])) };
-  console.log(`offer ${a.id ?? "1"}: ${t.price} market coin per ${t.period} for one chain under ${offerTerms(a).under.join(", ")}, `
-    + `of up to ${t.throughput} bytes a second of blocks and ${t.storage} bytes of state growth a block; ` + (t.hashrate ? `${t.hashrate} hashes per second` : "the hash rate its miner measures"));
+  const t = { ...DEFAULT_TERMS, ...Object.fromEntries(["price", "period", "throughput", "storage"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])) };
+  console.log(`offer: ${t.price} market coin per ${t.period} for one chain under ${offerTerms(a).under.join(", ")}, `
+    + `of up to ${t.throughput} bytes a second of blocks and ${t.storage} bytes of state growth a block, promised ${a.hashrate ? `${a.hashrate} hashes a second` : `${PROMISE_PERCENT}% of what its miner measures`}; ` + (a["max-chains"] !== undefined ? `renewals only once it hosts ${a["max-chains"]}` : "as many chains as are ordered"));
   if (a.burn) {
     console.log(`burns until ${a.burn} is burned for ${address} on ${burnChain(a["burn-chain"] ?? a.market, a.market)}, once`);
   }
@@ -494,8 +498,8 @@ try {
   const pass = (flag) => (a[flag] === undefined ? [] : [`--${flag}`, a[flag]]);
   const sponsorBin = a["sponsor-bin"]?.includes("/") ? ["--sponsor-bin", resolve(a["sponsor-bin"])] : pass("sponsor-bin");
   const sellArgs = [...where, "--market", a.market, "--key", key,
-    ...pass("id"), ...pass("price"), ...pass("period"), ...pass("throughput"), ...pass("storage"), ...(a.under ?? []).flatMap((p) => ["--under", p]),
-    ...pass("hashrate"), ...pass("fee"), ...pass("burn"), ...pass("burn-chain"),
+    ...pass("hashrate"), ...pass("max-chains"), ...pass("price"), ...pass("period"), ...pass("throughput"), ...pass("storage"), ...(a.under ?? []).flatMap((p) => ["--under", p]),
+    ...pass("fee"), ...pass("burn"), ...pass("burn-chain"),
     ...sponsorBin, ...pass("sponsor-port"), ...pass("sponsor-url"), ...pass("storage-rate"), ...pass("storage-budget"),
     "--interval", a.interval, ...(a.once ? ["--once"] : []), ...(a.resume ? ["--resume"] : [])];
 

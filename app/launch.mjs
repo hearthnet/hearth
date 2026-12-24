@@ -1,94 +1,91 @@
-// The one transaction that launches a chain at several hosts: an order at
-// each chosen offer, all naming the same path and carrying the same genesis.
-import { orderWrite, recordsBody } from "../client/tx.mjs";
-import { isRenewal, overLimits, parseOffer } from "../client/records.mjs";
+// The one transaction that launches a chain at several hosts: a lease at
+// each chosen host, all naming the same path and carrying the same genesis.
+import { recordsBody } from "../client/tx.mjs";
+import { leaseKey, leaseMarket, startLease } from "../client/leases.mjs";
+import { overLimits } from "../client/records.mjs";
 
 /**
- * The offers (`terms`, `<host>/<id>` → parsed offer) a chain with `spec`
- * under `parent` can be ordered at: those selling under `parent` whose
- * throughput and storage take `spec`; the market refuses an order at any
- * other, or judges it void. `[{ k, host, id, offer, price, perBlock }]`,
- * cheapest per market block first.
+ * The hosts (`terms`, host → parsed terms) that take a new chain with `spec`
+ * under `parent`: `[{ host, offer, price, perBlock }]`, cheapest per market
+ * block first.
  */
 export function offersFor({ terms, parent, spec }) {
-  return [...terms].filter(([, offer]) => offer.under.includes(parent) && !overLimits(offer, spec)).map(([k, offer]) => {
-    const [host, id] = k.split("/");
-    return { k, host, id, offer, price: offer.price, perBlock: Number(offer.price) / Number(offer.period) };
-  }).sort((a, b) => a.perBlock - b.perBlock || (a.k < b.k ? -1 : 1));
+  return [...terms].filter(([, offer]) => offer.sells === "new" && offer.under.includes(parent) && !overLimits(offer, spec))
+    .map(([host, offer]) => ({ host, offer, price: offer.price, perBlock: Number(offer.price) / Number(offer.period) }))
+    .sort((a, b) => a.perBlock - b.perBlock || (a.host < b.host ? -1 : 1));
 }
 
 /**
- * The offers the buyer chose (`[{ k, host, id }]`, `k` `<host>/<id>`), each
- * with the text the buyer was shown (`shown`, `<host>/<id>` → text): what
- * the order asserts. Throws when an offer's text in `now` is not exactly
- * that, so a buyer never pays terms it was not shown.
+ * Throws when a lease of `path` can't start on the terms the buyer was shown
+ * (`chosen`, `[{ host, terms }]`) in the market `m`: a host's terms changed
+ * or are gone, or the path is leased already, at any host. The buyer's own
+ * lease there is a payment that landed: launching again would pay twice.
  */
-export function chosenTerms({ offers, shown, now, name = (host) => host }) {
-  return offers.map(({ k, host, id }) => {
-    const terms = shown.get(k);
-    if (now.get(k) === undefined || now.get(k) !== terms) {
-      throw new Error(`The offer at ${name(host)} ${now.get(k) === undefined ? "has closed" : "has new terms"} since you chose it. Check your hosts and launch again.`);
-    }
-    return { host, id, terms };
-  });
-}
-
-/**
- * Throws when a chosen offer's host (`[{ host }]`), at any of its offers,
- * holds `path` for a genesis still paid for (an order there `owed` and
- * `active` in `verdicts`): a new genesis landing there now would be void
- * (client/verdict.mjs).
- */
-export function heldCheck({ chosen, orders, verdicts, path, name = (host) => host }) {
-  for (const { host } of chosen) {
-    const holder = orders.find((o) => o.host === host && o.path === path && verdicts.get(o.key)?.kind === "owed" && verdicts.get(o.key).active);
-    if (holder) throw new Error(`${name(host)} hosts another genesis of ${path} until market block ${verdicts.get(holder.key).until}; pick another name or host.`);
+export function launchCheck({ m, chosen, payer, path, name = (host) => host }) {
+  const held = m.leases.find((l) => l.path === path && l.live);
+  if (held) throw new Error(held.buyer === payer ? `You already paid for ${path} at ${name(held.host)}: see Your apps.` : `Someone else leases ${path}; pick another name.`);
+  for (const { host, terms } of chosen) {
+    const now = m.offers.get(host);
+    if (now === undefined || now !== terms) throw new Error(`${name(host)} ${now === undefined ? "has closed its offer" : "changed its terms"} since you chose it. Check your hosts and launch again.`);
   }
 }
 
-/**
- * Throws when a chosen offer (`[{ host, id, terms }]`, `terms` its text as
- * the buyer saw it) is gone or has other terms in `offers` (`<host>/<id>` →
- * text now), or when `payer` already has an order for `path` at one of these
- * hosts in `orders` (a payment that landed: launching again would pay twice).
- * The market refuses an order whose offer changed anyway; this says why first.
- */
-export function launchCheck({ chosen, offers, orders, payer, path, name = (host) => host }) {
-  for (const { host, id, terms } of chosen) {
-    if (orders.some((o) => o.host === host && o.path === path && o.payer === payer && !isRenewal(o.value))) throw new Error(`You already paid for ${path} at ${name(host)}: see Your apps.`);
-    const now = offers.get(`${host}/${id}`);
-    if (now === undefined) throw new Error(`The offer at ${name(host)} has closed; choose again.`);
-    if (now !== terms || !parseOffer(terms)) throw new Error(`${name(host)} changed its terms; review again.`);
-  }
-}
-
-/**
- * The body ordering `path` at each chosen offer (at most one per host),
- * sorted by host, each `periods` periods at the offer's price, carrying
- * `value`. `nonce`, the payer's market nonce, also tells its orders apart
- * (`n`).
- */
-export function launchBody({ chosen, payer, nonce, path, value, periods, chainPath, fee }) {
-  const hosts = chosen.map((c) => c.host);
-  if (new Set(hosts).size !== hosts.length) throw new Error("one offer per host");
-  const written = [...chosen].sort((a, b) => (a.host < b.host ? -1 : 1))
-    .map(({ host, id, terms }) => orderWrite({ host, id, terms, payer, n: nonce, path, value, periods }));
+/** The body leasing `path` for `periods` periods at each chosen host, carrying `value`: `{ keys, until, body }`, `until` the earliest end. */
+export async function launchBody(sdk, { m, chosen, payer, nonce, path, value, periods, chainPath, fee }) {
+  if (new Set(chosen.map((c) => c.host)).size !== chosen.length) throw new Error("each host once");
+  const starts = await Promise.all([...chosen].sort((a, b) => (a.host < b.host ? -1 : 1)).map(async ({ host, terms }) => ({ key: leaseKey(host, path), ...await startLease(sdk, { m, host, terms, path, value, buyer: payer, periods }) })));
   return {
-    keys: written.map((w) => w.actions[1].key),
-    paid: written.reduce((sum, w) => sum + w.paid, 0n),
-    body: recordsBody({ signer: payer, nonce, chainPath, actions: written.flatMap((w) => w.actions), payments: written.flatMap((w) => w.payments), fee }),
+    keys: starts.map((s) => s.key),
+    until: starts.reduce((lo, s) => (s.until < lo ? s.until : lo), starts[0].until),
+    body: recordsBody({ signer: payer, nonce, chainPath, actions: starts.flatMap((s) => s.actions), payments: starts.flatMap((s) => s.payments), fee }),
   };
 }
 
 /**
  * One attempt at the launch transaction, read fresh from `reader`: the
  * nonce first, then the market. A payment that lands between the two reads
- * then shows as an order (refused by `launchCheck`) while the nonce is the
+ * then shows as a lease (refused by `launchCheck`) while the nonce is the
  * one it used, so a second payment is never signed with a fresh nonce.
  */
-export async function launchAttempt({ reader, market, chosen, payer, path, value, periods, chainPath, fee, name }) {
+export async function launchAttempt(sdk, { reader, market, chosen, payer, path, value, periods, fee, name, read = leaseMarket }) {
   const { nonce } = await reader.account(market, payer);
-  const latest = await reader.market(market);
-  launchCheck({ chosen, offers: latest.offers, orders: latest.orders, payer, path, name });
-  return launchBody({ chosen, payer, nonce, path, value, periods, chainPath, fee: await fee() });
+  const m = await read(sdk, reader, market, { max: MOST_READ, keys: chosen.map(({ host }) => leaseKey(host, path)) });
+  launchCheck({ m, chosen, payer, path, name });
+  return { ...await launchBody(sdk, { m, chosen, payer, nonce, path, value, periods, chainPath: market.split("/"), fee: await fee() }), height: m.height };
+}
+
+/** The most offers, and leases, a page reads of a market: anyone can add more. */
+export const MOST_READ = 5000;
+
+/** Market blocks a payment may take to land before this page says it has not. */
+export const LANDING = 20n;
+
+/**
+ * What became of a launch this browser sent (`{ key, genesis, until, height
+ * }`, the last two market blocks: its end, and the tip it was signed at), in
+ * the market `m`: `paid`, `ended`, `paying`, `taken` (another lease holds the
+ * path: it landed first, and this one paid nothing) or `lost` (not in a
+ * block after LANDING of them: nothing is paid while it is not).
+ */
+export function standing(m, { key, genesis, until, height }) {
+  const lease = m.leases.find((l) => l.key === key);
+  if (lease?.genesis === genesis) return lease.live ? "paid" : "ended";
+  if (m.height >= until) return "ended";
+  if (lease?.live) return "taken";
+  return m.height > height + LANDING ? "lost" : "paying";
+}
+
+/**
+ * What became of a renewal this page sent (`{ key, was, text, until, nonce,
+ * height }`: the lease before and after it), in the market `m`, `nonce` its
+ * buyer's next one there now: `paid`, `refused` (it can't land any more),
+ * `lost` (not in a block after LANDING of them) or `paying`.
+ */
+export function renewalStanding(m, sent, nonce) {
+  const lease = m.leases.find((l) => l.key === sent.key);
+  if (lease?.text === sent.text) return "paid";
+  // Renewed on top since, by anyone: its end is past ours only if ours counted, when our turn is used too.
+  if (nonce > sent.nonce) return lease && lease.text !== sent.was && lease.until >= sent.until ? "paid" : "refused";
+  if (lease?.text !== sent.was) return "refused";
+  return m.height > sent.height + LANDING ? "lost" : "paying";
 }

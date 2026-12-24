@@ -7,7 +7,6 @@ import { readFileSync } from "node:fs";
 import * as sdk from "../../vendor/lattice-sdk.js";
 import { accountFromPrivateKey, encodeTransactionBody } from "../../vendor/lattice-sdk.js";
 import { isAddress, moduleCID } from "../../client/records.mjs";
-import { MARKET_POLICY } from "../../client/market.mjs";
 
 const key = (n) => accountFromPrivateKey(new Uint8Array(32).fill(n)).address;
 const HOST = key(1);
@@ -112,23 +111,10 @@ test("coin, deposits and withdrawals pass", () => {
   assert.ok(accepts([], { credits: [[OTHER, 5n]] }));
 });
 
-test("the policy reads an offer as client/records.mjs writes and parses it", async () => {
-  const { formatOffer, parseOffer } = await import("../../client/records.mjs");
-  const under = ["Nexus/\u{1F600}", "Nexus/ｚ", "Nexus"];
-  const text = formatOffer({ hashrate: 1n, price: 50n, period: 10n, throughput: 1n, storage: 1n, blocks: HOST, under });
-  assert.ok(parseOffer(text));
-  const order = (terms, path) => [{ key: offerKey(), oldValue: terms, newValue: terms }, { key: orderKey({ path }), newValue: "{}" }];
-  for (const parent of under) assert.ok(accepts(order(text, `${parent}/app`), { credits: [[HOST, 50n]] }), parent);
-  const utf16 = text.split("\n").slice(0, 6).concat(["under Nexus", "under Nexus/\u{1F600}", "under Nexus/ｚ"]).join("\n");
-  assert.equal(parseOffer(utf16), undefined);
-  assert.ok(!accepts(order(utf16, "Nexus/app"), { credits: [[HOST, 50n]] }), "sorted by UTF-16 code units, not bytes");
-});
-
-test("the committed module is the one chain/spec-v31-testnet.json and client/market.mjs name", () => {
+test("the committed module is the one chain/spec-v31-testnet.json names", () => {
   const cid = moduleCID(sdk, readFileSync(new URL("../../chain/policy-v31.wasm", import.meta.url)).toString("base64"));
   const spec = JSON.parse(readFileSync(new URL("../../chain/spec-v31-testnet.json", import.meta.url), "utf8"));
   assert.deepEqual(spec.wasmPolicies.map((p) => p.moduleCID), [cid]);
-  assert.equal(MARKET_POLICY, cid);
 });
 
 test("an address is read the same way here and in client/records.mjs: only its canonical spelling", () => {

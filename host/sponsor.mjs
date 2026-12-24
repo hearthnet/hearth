@@ -19,7 +19,8 @@ export function sponsorBinary(bin = "lattice-sponsor", PATH = process.env.PATH) 
  * lattice-sponsor's arguments: the node's loopback API and cookie, its key,
  * where it listens (every interface only when the seller advertises a public
  * URL and no proxy beside it serves that URL: `loopback`), and storage for work at `storageRate` bytes per market coin, paid in
- * coin to the seller (`payTo`). Its `GET /terms` names its own address
+ * coin to `payTo`: its own key, never the seller's, or a lease's payment
+ * would buy storage as well. Its `GET /terms` names its own address
  * (`address`), the one the offer's blocks pay, which is how a buyer sees
  * the sponsor is this host's. It pins at most
  * `storageBudget` bytes in all.

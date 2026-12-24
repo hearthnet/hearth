@@ -19,10 +19,10 @@ pub fn validate(context: &[u8], _scratch: &mut [u32]) -> bool {
     (|| {
         let bytes = transaction_body(context)?;
         let body = Body::parse(bytes)?;
-        let writer = first_signer(bytes)?;
         for action in body.actions()? {
             let owner = action?.key.rsplit(|&byte| byte == b'/').next()?;
-            (is_address(owner) && owner == writer).then_some(())?;
+            // Read only for a write: a genesis pays its premine in a transaction nobody signs.
+            (is_address(owner) && owner == first_signer(bytes)?).then_some(())?;
         }
         Some(())
     })()
