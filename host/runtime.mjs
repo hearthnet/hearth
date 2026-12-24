@@ -134,10 +134,18 @@ export async function initManagedNode({ home, lattice, free = freePort }) {
   return root;
 }
 
+/** Whether something listens on `port`, on every interface or on loopback alone (a bind to one can succeed beside the other). */
+async function taken(port) {
+  for (const host of ["127.0.0.1", "0.0.0.0", "::1", "::"]) {
+    const code = await new Promise((ok) => { const s = createServer(); s.once("error", (e) => ok(e.code)); s.listen({ port, host, ipv6Only: host.includes(":") }, () => s.close(() => ok())); });
+    if (code === "EADDRINUSE") return true;   // others: this machine has no such address, say
+  }
+  return false;
+}
+
 /** The first port nothing listens on, of `port` and every tenth after it. */
 export async function freePort(port) {
-  const open = (p) => new Promise((ok) => { const s = createServer(); s.once("error", () => ok(false)); s.listen(p, () => s.close(() => ok(true))); });
-  for (let p = port; p < port + 200; p += 10) if (await open(p)) return p;
+  for (let p = port; p < port + 200; p += 10) if (!(await taken(p))) return p;
   throw new Error(`no free port from ${port} to ${port + 190}`);
 }
 
@@ -159,9 +167,10 @@ const tail = (file) => { try { return readFileSync(file, "utf8").trimEnd().split
 
 // The nodes this process runs: stopped when it exits, or dies of a signal
 // nothing else here handles (Ctrl-C reaches them anyway, in its process group).
+// `watchExit` alone makes such a signal a normal exit, which ends a tunnel too.
 const owned = new Set();
 let watching = false;
-function watchExit() {
+export function watchExit() {
   if (watching) return;
   watching = true;
   process.on("exit", () => { for (const stop of owned) stop(); });

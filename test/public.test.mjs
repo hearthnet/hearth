@@ -111,43 +111,62 @@ test("a quick tunnel Cloudflare refuses for now is tried again, then the last fa
   assert.equal(n, 3, "the first try and one per wait");
 });
 
-/** A `lattice` command over a config held here, and what it was asked. */
-function latticeOf(root, config = {}) {
+/** A `lattice` command over a config held here (never `lattice.json`: `config set` writes elsewhere), and what it was asked. */
+function latticeOf(config = {}) {
   const asked = [];
-  const save = () => writeFileSync(join(root, "lattice.json"), JSON.stringify(config));
-  save();
-  return { asked, config, run: (...args) => {
+  return { asked, config, run: async (...args) => {
     asked.push(args.join(" "));
-    const [verb, how, what] = args;
+    const [, how, what] = args;
     if (how === "get") { if (config[what] === undefined) throw new Error("not set"); return `${JSON.stringify(config[what])}\n`; }
-    if (how === "set") { const at = what.indexOf("="); config[what.slice(0, at)] = what.slice(at + 1); save(); }
-    if (how === "unset") { delete config[what]; save(); }
+    if (how === "set") { const at = what.indexOf("="); config[what.slice(0, at)] = what.slice(at + 1); }
+    if (how === "unset") delete config[what];
     return "";
   } };
 }
+const A = "https://a.trycloudflare.com", B = "https://b.trycloudflare.com";
 
-test("the node is told the tunnel's address, once for each, and restarts to announce it", async () => {
-  const root = temp(), l = latticeOf(root), A = "https://a.trycloudflare.com", B = "https://b.trycloudflare.com";
-  let down = 0;
-  const answers = async () => down-- <= 0;
-  down = 3;
-  assert.equal(await announce({ root, url: A, run: l.run, answers, everyMs: 1 }), A);
-  assert.deepEqual(l.asked, ["config get publicReadURL", `config set publicReadURL=${A}`, "restart"]);
+test("a node about to start is told the tunnel's address; one that runs restarts for each new one", async () => {
+  const l = latticeOf();
+  assert.equal(await announce({ url: A, runs: false, run: l.run }), A);
+  assert.deepEqual(l.asked, ["config get publicReadURL", `config set publicReadURL=${A}`], "no restart");
+  l.asked.length = 0;
+  let down = 3;
+  assert.equal(await announce({ url: B, runs: true, run: l.run, answers: async () => down-- <= 0, everyMs: 1 }), B);
+  assert.deepEqual(l.asked, ["config get publicReadURL", `config set publicReadURL=${B}`, "restart"], "the last tunnel's address is replaced");
   assert.ok(down < 0, "it waited for the node");
   l.asked.length = 0;
-  await announce({ root, url: A, run: l.run, answers }); assert.deepEqual(l.asked, ["config get publicReadURL"], "nothing to change");
-  await announce({ root, url: B, run: l.run, answers }); assert.equal(l.config.publicReadURL, B, "a new tunnel, a new address");
-  unannounce({ root, run: l.run }); assert.equal(l.config.publicReadURL, undefined);
-  l.asked.length = 0; unannounce({ root, run: l.run }); assert.deepEqual(l.asked, [], "nothing of ours to take back");
-  await assert.rejects(announce({ root, url: A, run: l.run, answers: async () => false, everyMs: 1, timeoutMs: 5 }), /did not come back/);
+  await announce({ url: B, runs: true, run: l.run }); assert.deepEqual(l.asked, ["config get publicReadURL"], "nothing to change");
+  await unannounce({ run: l.run }); assert.equal(l.config.publicReadURL, undefined);
+  await assert.rejects(announce({ url: A, runs: true, run: l.run, answers: async () => false, everyMs: 1, timeoutMs: 5 }), /did not come back/);
 });
 
 test("an address the operator announces is left alone", async () => {
-  const root = temp(), MINE = "https://reads.example.org", l = latticeOf(root, { publicReadURL: MINE });
-  assert.equal(await announce({ root, url: "https://a.trycloudflare.com", run: l.run }), MINE);
-  unannounce({ root, run: l.run });
-  assert.equal(l.config.publicReadURL, MINE); assert.deepEqual(l.asked, ["config get publicReadURL"]);
-  // Set by them over one of ours.
-  l.config.publicReadURL = undefined; await announce({ root, url: "https://a.trycloudflare.com", run: l.run });
-  l.run("config", "set", `publicReadURL=${MINE}`); unannounce({ root, run: l.run }); assert.equal(l.config.publicReadURL, MINE);
+  const MINE = "https://reads.example.org", l = latticeOf({ publicReadURL: MINE });
+  assert.equal(await announce({ url: A, runs: true, run: l.run }), MINE);
+  await unannounce({ run: l.run });
+  assert.equal(l.config.publicReadURL, MINE); assert.deepEqual(l.asked, ["config get publicReadURL", "config get publicReadURL"]);
+});
+
+test("a node of the operator's own is never restarted: they are told what to run", async () => {
+  const l = latticeOf(), said = [];
+  assert.equal(await announce({ lattice: "lattice", root: "/their/node", url: A, runs: true, mayRestart: false, run: l.run, log: (line) => said.push(line) }), undefined);
+  assert.deepEqual(l.asked, ["config get publicReadURL"]);
+  assert.match(said[0], /lattice config set publicReadURL=https:\/\/a\.trycloudflare\.com --root \/their\/node\nthen restart/);
+});
+
+test("a node this process runs restarts for its address while this process waits for it", async () => {
+  const { runManagedNode } = await import("../host/runtime.mjs");
+  const home = temp(), dir = temp(), lattice = join(dir, "lattice");
+  // `up` answers as a node does until told to restart (exit 75); `restart` returns once it is up again.
+  writeFileSync(lattice, `#!${process.execPath}
+const fs = require("node:fs"), http = require("node:http"), a = process.argv.slice(2), root = a[a.indexOf("--root") + 1], at = (f) => root + "/" + f;
+const pid = () => { try { return fs.readFileSync(at("pid"), "utf8"); } catch { return ""; } };
+if (a[0] === "init") fs.writeFileSync(at("lattice.json"), "{}");
+else if (a[0] === "config") { if (a[1] === "get") process.exit(1); fs.appendFileSync(at("set"), a[2]); }
+else if (a[0] === "restart") { const was = pid(); process.kill(was, "SIGUSR2"); const end = Date.now() + 10000; const t = setInterval(() => { if (pid() !== was) process.exit(0); if (Date.now() > end) { console.error("not started again"); process.exit(1); } }, 50); }
+else { process.on("SIGUSR2", () => process.exit(75)); fs.mkdirSync(at("chains/Nexus"), { recursive: true }); fs.writeFileSync(at("chains/Nexus/.cookie"), "c");
+  http.createServer((q, s) => { s.statusCode = 401; s.end("this requires the node's cookie"); }).listen(JSON.parse(fs.readFileSync(at("lattice.json"))).rpc, "127.0.0.1", () => fs.writeFileSync(at("pid"), String(process.pid))); }
+`); chmodSync(lattice, 0o755);
+  const node = await runManagedNode({ home, lattice, log: () => {}, pollMs: 50 });
+  try { assert.equal(await announce({ lattice, root: node.root, url: A, runs: true, everyMs: 20 }), A); assert.ok(node.running()); } finally { node.stop(); }
 });

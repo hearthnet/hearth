@@ -30,31 +30,32 @@ export function snippet({ sdkURL, chain, genesis, entry, nodes, sponsors = [], o
   import { connect, EndpointResolver, NodeClient } from ${inScript(sdkURL)};
 
   const chain = ${inScript(chain)}, path = chain.split("/");
-  // Your hosts when this was copied. An address can change, so when they don't
-  // answer, the network is asked who serves the chain now. Anyone may offer
-  // to: a stranger's node can't sign for your users, but could show made-up
-  // data. Without lookup(), only
-  // these hosts are used.
+  // Your hosts when this was copied. If their addresses change, the network is
+  // asked who serves the chain now. Anyone may offer to: a stranger's node
+  // can't sign for your users, but could show made-up data. To read from these
+  // hosts only, delete the line below that calls lookup().
   const known = ${inScript(nodes)};
   const serving = async (urls) => (await Promise.all(urls.map(async (url) => {
     try {
       const info = await new NodeClient(url, path).chainInfo(AbortSignal.timeout(8000));
-      return info.genesisHash === ${inScript(genesis)} && url;
+      return info.genesisHash === ${inScript(genesis)} && { url, writes: info.acceptsSubmit === true };
     } catch { return false; }
-  }))).filter(Boolean);
+  }))).filter(Boolean).sort((a, b) => b.writes - a.writes);
   const lookup = async () => {
     const network = new EndpointResolver(new NodeClient(${inScript(entry)}, ["Nexus"]));
-    return (await network.resolve(path, AbortSignal.timeout(20000))).map((host) => host.url);
+    return (await network.resolve(path, AbortSignal.timeout(20000))).map((host) => host.url).filter((url) => !known.includes(url));
   };
-  let node = await serving(known);
-  if (node.length < ${need}) node = [...new Set([...node, ...await serving(await lookup().catch(() => []))])];
-  if (node.length < ${need}) throw new Error("Too few of this app's hosts answer: try again later.");
+  let hosts = await serving(known);
+  if (hosts.length < ${need}) hosts.push(...(await serving(await lookup().catch(() => []))).slice(0, ${need} - hosts.length));
+  if (hosts.length < ${need}) throw new Error("Too few of this app's hosts answer: try again later.");
+  // Writes go to the first, so one that takes them.
+  const node = hosts.sort((a, b) => b.writes - a.writes).map((host) => host.url);
 
   const db = await connect({
     chain,
     node,
-    ${need > 1 ? `// A block is read only once two nodes hold it. With 1 here and in the two
-    // checks above, one is enough, but it alone names the chain's tip.
+    ${need > 1 ? `// A block is read only once two nodes hold it. If both your hosts moved,
+    // both nodes looked up may be one stranger's.
     minAgree: 2,` : `// Reads trust one node. Pay a second host and copy this again to check it.
     minAgree: 1,`}
     ${sponsors.length ? `sponsors: ${inScript(sponsors)},` : `// Writes pay their fee in this chain's coin, from the writing key: give

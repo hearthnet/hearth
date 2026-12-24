@@ -107,7 +107,8 @@ test("--install writes units for the node and the seller, the seller after the n
   assert.match(node, /^RestartPreventExitStatus=78$/m);
   assert.match(seller, /^ExecStart=\/usr\/bin\/node \/opt\/hearth\/bin\/hearth.mjs sell --root "\/srv\/my node" --offer \/srv\/o.json --key \/k\/100%%\$\$HOME$/m);
   assert.match(seller, /^After=hearth-node.service$/m);
-  assert.match(seller, /^Requires=hearth-node.service$/m);
+  assert.match(seller, /^Wants=hearth-node.service$/m);
+  assert.doesNotMatch(seller, /^(Requires|BindsTo|PartOf)=/m, "a node restart must not restart the seller");
   assert.match(seller, /^Restart=on-failure$/m, "not after it exits 0: `hearth stop`, once nothing paid is left");
   assert.match(seller, /^RestartPreventExitStatus=78$/m, "nor after 78: a market it refuses");
   for (const unit of [node, seller]) assert.doesNotMatch(unit, /network-online/, "a user manager has no network-online.target");
@@ -134,7 +135,7 @@ test("--install writes units for the node and the seller, the seller after the n
   assert.match(mac.note, /logged in.*LaunchDaemons/);
   const remote = serviceUnits({ platform: "linux", home: "/home/h", command, path: "/usr/bin:/bin" });
   assert.deepEqual(remote.units.map((u) => u.file), ["/home/h/.config/systemd/user/hearth.service"], "with --node: no node to run here");
-  assert.doesNotMatch(remote.units[0].content, /Requires=/);
+  assert.doesNotMatch(remote.units[0].content, /Wants=/);
   assert.throws(() => serviceUnits({ platform: "win32", home: "C:", command, nodeCommand, path: "" }), /systemd/);
 });
 

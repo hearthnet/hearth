@@ -20,11 +20,11 @@ test("the snippet is a whole page: it loads the pinned SDK, connects to this cha
 // The page itself, run over a stand-in SDK: `up` maps the nodes that answer to
 // the genesis they serve, `listed` is who the network says serves the chain.
 let runs = 0;
-async function run(page, { up, listed }) {
+async function run(page, { up, listed, readOnly }) {
   const at = `run${runs++}`, asked = [];
-  globalThis[at] = { up, asked, listed };
+  globalThis[at] = { up, asked, listed, readOnly };
   const sdk = `const t = globalThis.${at};
-    export class NodeClient { constructor(url, path) { this.url = url; this.path = path; } async chainInfo() { if (!(this.url in t.up)) throw new Error("down"); return { genesisHash: t.up[this.url] }; } }
+    export class NodeClient { constructor(url, path) { this.url = url; this.path = path; } async chainInfo() { if (!(this.url in t.up)) throw new Error("down"); return { genesisHash: t.up[this.url], acceptsSubmit: !t.readOnly?.includes(this.url) }; } }
     export class EndpointResolver { constructor(root) { this.root = root; } async resolve(path) { t.asked.push([this.root.url, path.join("/")]); if (!t.listed) throw new Error("down"); return t.listed.map((url) => ({ url })); } }
     export const connect = async (options) => { t.options = options; const kept = {}; return { address: "me", set: async (k, v) => { kept[k] = v; }, get: async (k) => kept[k] }; };`;
   const script = page({ sdkURL: `data:text/javascript,${encodeURIComponent(sdk)}` }).match(/<script type="module">([^]*)<\/script>/)[1];
@@ -54,6 +54,23 @@ test("with two hosts, one that moved is looked up, and one node alone is never e
   assert.deepEqual([moved.node, moved.minAgree], [[B, C], 2]);
   await assert.rejects(run(two, { up: { [B]: genesis }, listed: [B] }), /Too few of this app's hosts answer/);
   await assert.rejects(run(one, { up: {}, listed: undefined }), /Too few of this app's hosts answer/);
+});
+
+test("writes go to a node that takes them, whoever is listed first", async () => {
+  const D = "https://second.example";
+  assert.deepEqual((await run(two, { up: { [B]: genesis, [C]: genesis }, readOnly: [B], listed: [C] })).node, [C, B]);
+  assert.deepEqual((await run(one, { up: { [D]: genesis, [C]: genesis }, readOnly: [D], listed: [D, C] })).node, [C]);
+});
+
+test("while one of two hosts answers, only one looked up joins it: strangers alone never agree", async () => {
+  const D = "https://second.example";
+  assert.deepEqual((await run(two, { up: { [B]: genesis, [C]: genesis, [D]: genesis }, listed: [C, D] })).node, [B, C]);
+});
+
+test("the snippet still runs, on its hosts only, without the line that calls lookup()", async () => {
+  const only = (more) => one(more).replace(/\n[^\n]*await lookup\(\)[^\n]*/, "");
+  assert.deepEqual((await run(only, { up: { [A]: genesis } })).node, [A]);
+  await assert.rejects(run(only, { up: { [C]: genesis }, listed: [C] }), /Too few/);
 });
 
 test("with one host's node, the snippet says its reads trust one node", () => {

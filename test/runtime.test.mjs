@@ -219,7 +219,10 @@ test("a new node takes the usual ports, or free ones beside another node; one al
   const home = temp(), root = await initManagedNode({ home, lattice, free: async (p) => p + 10 });
   assert.deepEqual(config(root), { listen: 4011, rpc: 8090 });
   await initManagedNode({ home, lattice, free: async (p) => p + 20 }); assert.deepEqual(config(root), { listen: 4011, rpc: 8090 });
-  const { createServer } = await import("node:net"), taken = createServer(); await new Promise((ok) => taken.listen(0, ok));
-  const { port } = taken.address(); if (port < 65_000) assert.notEqual(await freeFrom(port), port);
-  taken.close();
+  const { createServer } = await import("node:net");
+  for (const host of ["127.0.0.1", "0.0.0.0", "::"]) {
+    const taken = createServer(); await new Promise((ok) => taken.listen(0, host, ok));
+    const { port } = taken.address(); if (port < 65_000) assert.notEqual(await freeFrom(port), port, `taken on ${host}`);
+    taken.close();
+  }
 });
