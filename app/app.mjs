@@ -1080,13 +1080,13 @@ async function viewOrder(view, key, current) {
     ? `Pins block ${fmt(anchor.height)}; refresh it when you redeploy, about every ${fmt(WALK)} blocks (${blocksTime(WALK, blockTime)} at this chain's block time).`
     : `Pins the chain's genesis; once the chain is past ${fmt(CHECKPOINT_AFTER)} blocks (${blocksTime(Number(CHECKPOINT_AFTER), blockTime)} at this chain's block time), copy it again to pin a recent block.`;
   // No sponsors: a sponsor is a service of its own, not part of an offer. Writes pay fees from the writing key.
-  const use = { sdkURL: SDK_URL, chain: path, anchor, nodes, ownKeys };
+  const use = { sdkURL: SDK_URL, chain: path, genesis, entry: cfg.entry, anchor, nodes, ownKeys };
   $("#use").innerHTML = `<h2>Use it</h2>
     <div class="grid"><div><p class="muted small">Served by</p><p class="mono small">${nodes.map(esc).join("<br>")}</p></div>
     <div><p class="muted small">Height</p><p class="stat">${fmt(top)}</p></div>
     <div><p class="muted small">Hosts paid to run it</p><p class="mono small">${hosting.map((x) => esc(hostName(x.host))).join("<br>")}</p></div></div>
     ${!rulesKnown ? `<div class="notice bad">The rule presets did not load, so this page can't tell which keys this chain lets you write. <a href="" onclick="location.reload();return false">Reload</a> to try again.</div>`
-    : `<p class="muted">Paste this into any web page. It writes one key and reads it back, checking what it reads against a pinned block. ${pinNote} ${nodes.length > 1 ? "It reads a block only once two of these nodes hold it." : "Only one node serves the chain, so reads trust it: it could serve a made-up block."} Writes pay their fee in this chain's coin from the writing key (your premine is yours); a fee sponsor, a separate service, can pay instead: add its URL as <span class="mono">sponsors</span>.</p>
+    : `<p class="muted">Paste this into any web page. It writes one key and reads it back, checking what it reads against a pinned block. ${pinNote} ${nodes.length > 1 ? "It reads a block only once two nodes hold it." : "Only one node serves the chain, so reads trust it: it could serve a made-up block."} If a host's address changes, the page looks up who serves the chain now. Writes pay their fee in this chain's coin from the writing key (your premine is yours); a fee sponsor, a separate service, can pay instead: add its URL as <span class="mono">sponsors</span>.</p>
      <pre class="mono card soft" style="white-space:pre-wrap;margin:0" id="snippet">${esc(snippet(use))}</pre>
      <div class="row"><button class="btn small" id="copy">Copy</button><button class="btn small" id="tryWrite">Test write</button><span class="small" id="tryNote"></span></div>`}`;
   $("#copy")?.addEventListener("click", () => navigator.clipboard?.writeText($("#snippet").textContent).then(() => { $("#tryNote").textContent = "Copied."; }, () => {}));
