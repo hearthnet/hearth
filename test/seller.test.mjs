@@ -6,8 +6,8 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import * as sdk from "../vendor/lattice-sdk.js";
 import { moduleCID, parseGenesis } from "../client/records.mjs";
-import { TESTNET_MARKET } from "../client/market.mjs";
-import { leaseMismatch } from "../client/leases.mjs";
+import { HEARTH_MARKET } from "../client/market.mjs";
+import { LEASE_POLICY, leaseMismatch } from "../client/leases.mjs";
 import { DEFAULT_MARKET, unservedParents, markClosing, markReopen, nodeVersion, sellerChains, sellerFiles, sponsorBooks, startsReopened, sweep, sweepReserve, syncProgress } from "../host/hearth.mjs";
 import { miner } from "../host/pace.mjs";
 import { launch } from "../host/launch.mjs";
@@ -128,10 +128,10 @@ test("launch: pins every Volume and module of the genesis, then submits the gene
 });
 
 test("the fragment lists the market, every owed chain and every parent it sells under, each with the chains above it, never Nexus", () => {
-  assert.deepEqual(sellerChains({ market: DEFAULT_MARKET }), ["Nexus/testnet", DEFAULT_MARKET]);
+  assert.deepEqual(sellerChains({ market: DEFAULT_MARKET }), [DEFAULT_MARKET]); assert.deepEqual(sellerChains({ market: "Nexus/testnet/m" }), ["Nexus/testnet", "Nexus/testnet/m"]);
   assert.deepEqual(sellerChains({ market: DEFAULT_MARKET, owed: ["Nexus/other/deep/app", "Nexus/b", "Nexus/testnet/a"] }),
-    ["Nexus/b", "Nexus/other", "Nexus/testnet", "Nexus/other/deep", "Nexus/testnet/a", DEFAULT_MARKET, "Nexus/other/deep/app"], "any path, its ancestors first");
-  assert.deepEqual(sellerChains({ market: DEFAULT_MARKET, under: ["Nexus", "Nexus/x/y"] }), ["Nexus/testnet", "Nexus/x", DEFAULT_MARKET, "Nexus/x/y"], "the parents it sells under stay hosted");
+    ["Nexus/b", DEFAULT_MARKET, "Nexus/other", "Nexus/testnet", "Nexus/other/deep", "Nexus/testnet/a", "Nexus/other/deep/app"], "any path, its ancestors first");
+  assert.deepEqual(sellerChains({ market: DEFAULT_MARKET, under: ["Nexus", "Nexus/x/y"] }), [DEFAULT_MARKET, "Nexus/x", "Nexus/x/y"], "the parents it sells under stay hosted");
 });
 
 test("the seller lists no parent its node does not serve", async () => {
@@ -165,28 +165,18 @@ test("chain/spec.json names chain/policy.wasm by its own CID, the devnet market'
   assert.deepEqual(spec.wasmPolicies.map((p) => p.moduleCID), [cid]);
 });
 
-test("the mainnet market (chain/market.json) runs chain/policy-v31.wasm, by its own CID", () => {
-  const cid = moduleCID(sdk, readFileSync(new URL("../chain/policy-v31.wasm", import.meta.url)).toString("base64"));
-  assert.equal(JSON.parse(readFileSync(new URL("../chain/market.json", import.meta.url), "utf8")).moduleCID, cid);
+test("the default market is Nexus/hearth (chain/market.json), on chain/policy-v4.wasm by its own CID", () => {
+  const market = JSON.parse(readFileSync(new URL("../chain/market.json", import.meta.url), "utf8"));
+  assert.deepEqual(HEARTH_MARKET, { path: market.path, genesis: market.genesis }); assert.equal(market.path, DEFAULT_MARKET); assert.equal(market.moduleCID, LEASE_POLICY);
 });
 
-test("the default market is the v3.1 market on testnet, whose spec names chain/policy-v31.wasm by its own CID", () => {
-  const market = JSON.parse(readFileSync(new URL("../chain/market-v31-testnet.json", import.meta.url), "utf8"));
-  const spec = JSON.parse(readFileSync(new URL("../chain/spec-v31-testnet.json", import.meta.url), "utf8"));
-  assert.deepEqual(TESTNET_MARKET, { path: market.path, genesis: market.genesis });
-  assert.equal(market.path, DEFAULT_MARKET);
-  assert.deepEqual(spec.wasmPolicies.map((p) => p.moduleCID), [market.moduleCID]);
-});
-
-test("the default market's genesis, as lattice-node minted it, is chain/spec-v31-testnet.json with chain/policy-v31.wasm", () => {
-  const minted = JSON.parse(readFileSync(new URL("./fixtures/genesis-testnet-hearth-v31.json", import.meta.url), "utf8"));
-  const spec = JSON.parse(readFileSync(new URL("../chain/spec-v31-testnet.json", import.meta.url), "utf8"));
-  const module = readFileSync(new URL("../chain/policy-v31.wasm", import.meta.url)).toString("base64");
-  const g = parseGenesis(sdk, { ...minted, modules: { [moduleCID(sdk, module)]: module }, proofs: [] }, TESTNET_MARKET.path);
-  assert.equal(g.error, undefined);
-  assert.equal(g.cid, TESTNET_MARKET.genesis);
-  const plain = (v) => JSON.parse(JSON.stringify(v, (_, x) => (typeof x === "bigint" ? Number(x) : x)));
-  assert.deepEqual(plain(g.spec), spec);
+test("the default market's genesis, as lattice-node minted it, is chain/spec-v4.json, its premine to the account it names", () => {
+  // The block and its Volumes as the market's nodes serve them, by CID.
+  const minted = JSON.parse(readFileSync(new URL("./fixtures/genesis-hearth-v4.json", import.meta.url), "utf8")), volume = (cid) => sdk.decodeVolumeArchive(cid, Buffer.from(minted.volumes[cid], "base64"));
+  assert.equal(minted.genesis, HEARTH_MARKET.genesis);
+  const block = sdk.decodeCanonicalBlock(volume(minted.genesis).entries.find((e) => e.cid === minted.genesis).bytes); assert.equal(block.height, 0n);
+  const entries = Object.keys(minted.volumes).flatMap((cid) => volume(cid).entries), spec = sdk.decodeDagCbor(entries.find((e) => e.cid === block.specCID).bytes);
+  assert.deepEqual(JSON.parse(JSON.stringify(spec, (_, x) => (typeof x === "bigint" ? Number(x) : x))), JSON.parse(readFileSync(new URL("../chain/spec-v4.json", import.meta.url), "utf8")));
 });
 
 test("this version refuses any market whose policy is not exactly the v4 one", () => {

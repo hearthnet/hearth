@@ -1,7 +1,7 @@
 {
-  "note": "The Hearth market on mainnet, relaunched 2026-12-21 on the v3.1 policy. Its spec is chain/spec.json but for its policy, chain/policy-v31.wasm, by that module's CID (the spec chain/spec-v31-testnet.json holds).",
+  "note": "The Hearth market on mainnet, relaunched 2026-12-24 on the v4 policy (leases). Its spec is chain/spec-v4.json and its policy chain/policy-v4.wasm, by that module's CID.",
   "path": "Nexus/hearth",
-  "genesis": "bafyreia5zkaivo2x3d3do5mbpbpupnwzccrfhawecudvpbywenuv2l5d4q",
-  "moduleCID": "bafyreiascfdu23qs7eesg7fhndhxfxp7l7mlode2jghenfsygxlgg724l4",
+  "genesis": "bafyreichb3jol3kzjkabv6ii6dx4qpooe62stbudj35fuw4mcame3iiss4",
+  "moduleCID": "bafyreifpijyxfagywtvf5qg57jjbjfyaf4ajab2orf7smiqpc4yjukbfky",
   "targetBlockTime": 60000
 }

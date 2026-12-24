@@ -31,11 +31,11 @@ test("--period is market blocks, or hours, days or weeks at the market's block t
 });
 
 test("the offer's terms from flags: a price per period, the period in market blocks, limits, the market's parent and more, a promised hash rate and a cap only when given", () => {
-  assert.deepEqual(offerTerms({}), { price: 1000n, period: 1440n, throughput: 200000n, storage: 1000000n, under: ["Nexus/testnet"], hashrate: undefined, maxChains: undefined }, "the defaults, a day of one-minute blocks, testnet chains");
+  assert.deepEqual(offerTerms({}), { price: 1000n, period: 1440n, throughput: 200000n, storage: 1000000n, under: ["Nexus"], hashrate: undefined, maxChains: undefined }, "the defaults, a day of one-minute blocks, chains under Nexus");
   assert.deepEqual(offerTerms({ market: "Nexus/hearth" }).under, ["Nexus"], "mainnet's market sells under Nexus");
   assert.deepEqual(DEFAULT_TERMS, { price: "1000", period: "1d", throughput: "200000", storage: "1000000" });
   assert.deepEqual(offerTerms({ price: "7", throughput: "0", storage: "7", period: "12h", under: ["Nexus/testnet", "Nexus/a", "Nexus/testnet"], hashrate: "5000000", "max-chains": "5" }, 3000),
-    { price: 7n, period: 14400n, throughput: 0n, storage: 7n, under: ["Nexus/a", "Nexus/testnet"], hashrate: 5000000n, maxChains: 5n }, "the market's parent always; each once, sorted");
+    { price: 7n, period: 14400n, throughput: 0n, storage: 7n, under: ["Nexus", "Nexus/a", "Nexus/testnet"], hashrate: 5000000n, maxChains: 5n }, "the market's parent always; each once, sorted");
   for (const [flag, bad] of [["price", "0"], ["price", "1.5"], ["throughput", "-1"], ["throughput", "1.5"], ["storage", "x"], ["storage", "01"], ["hashrate", "0"], ["max-chains", "-1"], ["max-chains", "9007199254740992"], ["period", "1y"],
     ["under", ["Other"]], ["under", ["Nexus/"]], ["under", ["Nexus//a"]], ["under", [""]]]) {
     assert.throws(() => offerTerms({ [flag]: bad }), new RegExp(`--${flag}`), `${flag} ${bad}`);
@@ -206,7 +206,7 @@ test("`hearth sell` beside a fresh node: makes the key, and has the node host th
     assert.ok(out.includes(address) && !out.includes(privateKey), "the address, never the private key");
     assert.match(out, new RegExp(`waiting for the node to host ${DEFAULT_MARKET}`));
     assert.doesNotMatch(out, /HTTP 404/, "no error while the market is not hosted yet");
-    assert.deepEqual(node.puts, [{ body: { hostedChains: ["Nexus/testnet", DEFAULT_MARKET] }, condition: "*" }]);
+    assert.deepEqual(node.puts, [{ body: { hostedChains: [DEFAULT_MARKET] }, condition: "*" }]);
     assert.deepEqual(readdirSync(join(node.root, "hearth")).sort(), ["seller.json", "sponsor.json"], "no offer file: the offer is its flags");
   } finally { node.close(); }
 });
@@ -236,7 +236,7 @@ test("while the node syncs the market, the seller says how far it is and asks fo
     assert.equal(code, 0, out);
     assert.match(out, /syncing market: 5 \/ 10/);
     assert.doesNotMatch(out, /Send at least|send coin|hearth earn/i);
-    assert.deepEqual(node.puts.map((p) => p.body.hostedChains), [["Nexus/testnet", DEFAULT_MARKET]], "it still has the node host the market");
+    assert.deepEqual(node.puts.map((p) => p.body.hostedChains), [[DEFAULT_MARKET]], "it still has the node host the market");
   } finally { node.close(); }
 });
 
@@ -476,7 +476,7 @@ test("`hearth sell` alone sells at the default terms, and its first run says wha
     const first = await run();
     assert.equal(first.code, 0, first.out);
     assert.match(first.out, /You earn Hearth coin \(the market's coin\): buyers' leases pay the seller's key, and the blocks it makes pay its sponsor's key .*Spend it on hosting from any seller on the market\./);
-    assert.match(first.out, /offer: 1000 market coin per 1d for one chain under Nexus\/testnet, of up to 200000 bytes a second of blocks and 1000000 bytes of state growth a block, promised 80% of what its miner measures; as many chains as are ordered/);
+    assert.match(first.out, /offer: 1000 market coin per 1d for one chain under Nexus, of up to 200000 bytes a second of blocks and 1000000 bytes of state growth a block, promised 80% of what its miner measures; as many chains as are ordered/);
     const again = await run();
     assert.doesNotMatch(again.out, /You earn Hearth coin/, "said once, when the key is made");
   } finally { node.close(); }

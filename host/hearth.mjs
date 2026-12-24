@@ -3,19 +3,19 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { TESTNET_MARKET, reader } from "../client/market.mjs";
+import { HEARTH_MARKET, reader } from "../client/market.mjs";
 import { burnAddress, isHTTPS, isPath, parentOf, pathFromNexus } from "../client/records.mjs";
 import { submit } from "../client/tx.mjs";
 
 /** The market `hearth` sells on unless `--market` says (client/market.mjs). */
-export const DEFAULT_MARKET = TESTNET_MARKET.path;
+export const DEFAULT_MARKET = HEARTH_MARKET.path;
 /**
  * What `hearth sell` sells at unless its flags say: market coin a period
  * for one chain (`--price`), a period a day (`--period`), for chains of up
  * to 200,000 bytes a second of blocks (`--throughput`: the app's busy
  * preset, 1 MB blocks every 5 s) and 1 MB of state growth a block
  * (`--storage`), under the market's parent (`--under`, repeated, adds
- * parents: testnet's market sells testnet chains). The market pays 1,000
+ * parents: Nexus/hearth sells chains under Nexus). The market pays 1,000
  * coin a block, a block a minute.
  */
 export const DEFAULT_TERMS = { price: "1000", period: "1d", throughput: "200000", storage: "1000000" };

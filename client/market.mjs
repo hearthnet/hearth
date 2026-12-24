@@ -4,11 +4,10 @@
 import { get, list, volumeLoader } from "./state.mjs";
 
 /**
- * The testnet market the web app and `hearth` use unless told otherwise,
- * its path and genesis. It runs the v3.1 policy (chain/market-v31-testnet.json),
- * which this version refuses: the v4 market's go here once one opens.
+ * The market the web app and `hearth` use unless told otherwise, its path
+ * and genesis (chain/market.json): Nexus/hearth, on the v4 policy.
  */
-export const TESTNET_MARKET = { path: "Nexus/testnet/hearth-87e175", genesis: "bafyreibvqahfvcdtzv2qdhx5cmjwrsvryerfz7jpt47zdop2w5n3gi4aki" };
+export const HEARTH_MARKET = { path: "Nexus/hearth", genesis: "bafyreichb3jol3kzjkabv6ii6dx4qpooe62stbudj35fuw4mcame3iiss4" };
 
 /** Where receipt state keeps a receipt: a domain-separated SHA-256 of its key, in hex. */
 export async function receiptStorageKey(key) {

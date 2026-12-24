@@ -15,13 +15,12 @@ reward.
 There is no server. The market is a chain with a policy; the page reads it
 from any node that hosts it and checks every record against its CID.
 
-**This branch needs a v4 market.** The page, `hearth sell`, `stop` and
-`status` work with leases (`client/leases.mjs`) on a market running
-`chain/policy-v4.wasm`, and refuse any other (`leaseMismatch`). None runs in
-public yet: name one of your own (`chain/spec-v4.json`) with `--market`, or
-`?market=` and `?genesis=` on the page. The v3.1 markets,
-`Nexus/testnet/hearth-87e175` (`chain/market-v31-testnet.json`) and
-`Nexus/hearth` (`chain/market.json`), are for Hearth 3.2.0.
+The market is `Nexus/hearth` on mainnet (`chain/market.json`), relaunched on
+2026-12-24 on the v4 policy, `chain/policy-v4.wasm`: hosts sell leases
+(`client/leases.mjs`). The page, `hearth sell`, `stop` and `status` use it
+unless `--market` (or `?market=` and `?genesis=`) names another, and refuse
+one on any other policy (`leaseMismatch`). The policy is part of a chain's
+genesis, so it never changes; a new one takes a new chain.
 
 ## Sell hosting in one command
 
@@ -315,7 +314,7 @@ npx @hearthnet/hearth sell-coin 300000 --price 3000 [--float 100]
 
 `hearth sell-coin <coin> --price <parent coin>` locks `<coin>` of the seller
 key's market coin as a deposit demanding `<parent coin>` on the
-market's parent (Nexus/testnet for the default market), for all of it. It
+market's parent (Nexus for the default market), for all of it. It
 checks every amount, and refuses to leave the key less than `--float` for its
 fees, before it signs. Like `hearth sweep`, it refuses while the seller or
 a sponsor on `--sponsor-port` runs. A retry that finds an open
@@ -371,14 +370,11 @@ holds a path is the chains' to decide (its work), not the market's: a lease
 buys hosting, not the name. Committing the genesis on the parent chain does
 not hold it either: a commitment weighs nothing (Lattice spec 6.3).
 
-`chain/spec-v3-testnet.json` and `chain/policy-v3.wasm` make the v3
-market, the spec naming the module by its own CID;
-`chain/market-v3-testnet.json` holds its path, genesis and module CID.
-`chain/policy-v31.wasm` is this repo's build of `policy/src`, and
-`chain/spec-v31-testnet.json` the v3.1 market's spec naming it: the v3
-spec but for its policy, minted at `Nexus/testnet/hearth-87e175`;
-`chain/market-v31-testnet.json` holds its path, genesis and module CID,
-which `TESTNET_MARKET` names.
+`chain/spec-v4.json` is the market's spec, naming `chain/policy-v4.wasm`
+(this repo's build of `policy-v4/src`; `policy-v4/check.sh` rebuilds it to
+the same bytes in any folder) by its own CID; `chain/market.json` holds its
+path, genesis and module CID, which `HEARTH_MARKET` names. The `v3` and
+`v31` files are the markets before it.
 
 **Hosts** run `host/sell-hosting.mjs` (what `hearth sell` runs) as a client
 of a node's operator API. Its own fragment of the node's configuration,

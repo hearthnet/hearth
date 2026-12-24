@@ -11,7 +11,7 @@
 // the buyer's receipt on the parent, the buyer's withdrawal.
 import * as sdk from "../vendor/lattice-sdk.js";
 import { loadGenesis } from "../vendor/lattice-genesis.js";
-import { TESTNET_MARKET, reader } from "../client/market.mjs";
+import { HEARTH_MARKET, reader } from "../client/market.mjs";
 import { chainReaders, declaredNodes } from "../client/chains.mjs";
 import { deliveredHashrate, leaseMarket, leaseMismatch, noRenewal, parseTerms, promiseState, renewLease } from "../client/leases.mjs";
 import { moduleCID, isAddress, burnAddress, pathFromNexus } from "../client/records.mjs";
@@ -35,19 +35,14 @@ const DOCS = "https://hearthnet.github.io/";
 
 // ---- configuration: ?node=&entry=&market=&genesis=&sponsor= override the defaults ----
 const params = new URLSearchParams(location.search);
-// The markets this page knows, by path, and each one's genesis, so a node
-// serving another chain at that path is never read as the market. Both still
-// run the v3.1 policy, which this page refuses (`leaseMismatch`): until a v4
-// market opens, ?market= with ?genesis= names one of your own.
-const MARKETS = {
-  [TESTNET_MARKET.path]: TESTNET_MARKET.genesis,
-  "Nexus/hearth": "bafyreia5zkaivo2x3d3do5mbpbpupnwzccrfhawecudvpbywenuv2l5d4q",
-};
+// The market this page reads and its genesis (client/market.mjs), so a node
+// serving another chain at that path is never read as the market. ?market=
+// with ?genesis= reads another.
 const cfg = {
   // Any node hosting Nexus: it lists the market's nodes (findNode), and every other chain's (nodesFor).
   entry: params.get("entry") ?? "https://rpc.lattice.build",
   node: params.get("node"),
-  market: params.get("market") ?? TESTNET_MARKET.path,
+  market: params.get("market") ?? HEARTH_MARKET.path,
   // A fee sponsor that pays out the parent's coin for work; none by default.
   sponsor: params.get("sponsor") ?? "",
   blockSeconds: Number(params.get("blockSeconds") ?? 60),
@@ -67,7 +62,7 @@ const declared = (chainPath) => declaredNodes(sdk, cfg.entry, chainPath);
  */
 async function findNode() {
   const market = cfg.market.split("/");
-  const genesis = params.get("genesis") ?? MARKETS[cfg.market];
+  const genesis = params.get("genesis") ?? (cfg.market === HEARTH_MARKET.path ? HEARTH_MARKET.genesis : undefined);
   const hosts = await declared(cfg.market);
   const fastest = (some) => Promise.any(some.map(async ({ url }) => {
     if (genesis && (await new sdk.NodeClient(url, market).chainInfo(AbortSignal.timeout(5_000))).genesisHash !== genesis) throw new Error("another chain");
