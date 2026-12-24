@@ -334,11 +334,13 @@ async function pass() {
     ready = open || await fund(true);
     if (ready) startSponsor();
   }
+  const running = async (path) => { try { return (await n.api("/api/block/0", path)).hash; } catch (e) { if (e.status === 404) return undefined; throw e; } };
   if (!state) {
     // What an earlier run hosted for leases: kept until this one sees they are gone for good.
     const own = sellerChains({ market: marketPath, under });
     const hosted = ((await readFragment()).fragment.hostedChains ?? []).filter((p) => !own.includes(p));
-    state = hostState({ height: m.height, hosted, files: genesisFiles(join(dirname(resolve(args.key)), `genesis-${marketPath.replaceAll("/", "_")}`)), pinned });
+    const ran = await Promise.all(hosted.map(async (path) => ({ path, genesis: await running(path) ?? null })));
+    state = hostState({ height: m.height, hosted: ran, files: genesisFiles(join(dirname(resolve(args.key)), `genesis-${marketPath.replaceAll("/", "_")}`)), pinned });
   }
   const paid = paidChains(m, self);
   const [sellerAccount, sponsorAccount] = await Promise.all([n.account(marketPath, self), n.account(marketPath, sponsorAddress)]);
@@ -349,7 +351,6 @@ async function pass() {
 
   // The market, the parents it sells under and every chain it hosts this
   // pass, with the chains above each; then each leased genesis not launched yet.
-  const running = async (path) => { try { return (await n.api("/api/block/0", path)).hash; } catch (e) { if (e.status === 404) return undefined; throw e; } };
   const clear = await leasePass({ sdk, m, self, rpc, running, state, log, list: (paths) => listInFragment(sellerChains({ market: marketPath, owed: paths, under })) });
 
   if (closing) {

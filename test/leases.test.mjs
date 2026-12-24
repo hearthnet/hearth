@@ -1,7 +1,7 @@
 // The lease market's records (client/leases.mjs) and a host's pass
 // (host/leases.mjs) over a market given block by block.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -85,14 +85,26 @@ test("a lease gone for a few blocks, or replaced for a few, costs its chain noth
   assert.equal(n.runs.get(PATH), G1.cid); assert.equal(n.drops, 0);
 });
 
-test("a replacement that settles is run instead, once", async () => {
+test("a replacement that settles is run instead; a heavier chain nobody leased is left out, and the lease tried again now and then", async () => {
   const n = hostNode();
   await n.pass(market(10n, [ANNS(10n)], [G1])); await n.pass(market(11n, [BOBS(11n)], [G2]));
   await n.pass(market(11n + SETTLED, [BOBS(31n)], [G2])); assert.equal(n.drops, 1); await n.pass(market(32n, [BOBS(32n)], [G2])); assert.equal(n.runs.get(PATH), G2.cid);
   n.runs.set(PATH, G1.cid); // a heavier chain, served by others, comes back
-  for (let h = 33n; h < 120n; h += 10n) await n.pass(market(h, [BOBS(h)], [G2]));
-  assert.equal(n.drops, 2, "dropped again when it comes back, then left out: not again and again"); assert.deepEqual(n.hosted, []);
-  n.runs.delete(PATH); await n.pass(market(130n, [lease(G2, 900n, BOB, 130n)], [G2])); assert.equal(n.runs.get(PATH), G2.cid, "tried anew when it is renewed");
+  await n.pass(market(40n, [BOBS(40n)], [G2])); assert.equal(n.drops, 1, "as long to lead as the first had");
+  for (let h = 52n; h < 110n; h += 10n) await n.pass(market(h, [BOBS(h)], [G2]));
+  assert.equal(n.drops, 2, "not dropped again and again"); assert.deepEqual(n.hosted, []);
+  await n.pass(market(130n, [BOBS(130n)], [G2])); assert.equal(n.runs.get(PATH), G2.cid, "the rival is gone: the lease is served again, unasked");
+  for (let h = 140n; h < 400n; h += 10n) await n.pass(market(h, [BOBS(h)], [G2])); assert.equal(n.runs.get(PATH), G2.cid); assert.equal(n.drops, 2);
+});
+
+test("a file in the host's folder that is not one of its copies stops nothing", async () => {
+  const n = hostNode(); await n.pass(market(10n, [ANNS(10n)], [G1]));
+  for (const [name, text] of [["old", G2.value], ["torn", '{"id":'], ["odd", '{"id":"x","value":"{}"}']]) writeFileSync(join(n.dir, "genesis", `${name}.json`), text);
+  n.again(11n); n.runs.clear(); for (const h of [12n, 40n, 80n]) await n.pass(market(h, [ANNS(h)])); assert.equal(n.runs.get(PATH), G1.cid);
+});
+
+test("a chain hosted before a restart is trusted only when it is the one leased", async () => {
+  for (const [genesis, kept] of [[G1.cid, [PATH]], [G2.cid, []], [null, []]]) { const n = hostNode(); n.hosted = [{ path: PATH, genesis }]; n.again(10n); n.hosted = [PATH]; await n.pass(market(11n, [ANNS(11n)])); await n.pass(market(40n, [ANNS(40n)])); assert.deepEqual(n.hosted, kept); }
 });
 
 test("what ended is dropped and cleared after it settles, its genesis too when never taken", async () => {

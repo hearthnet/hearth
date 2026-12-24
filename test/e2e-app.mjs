@@ -141,7 +141,7 @@ try {
 
   const lease = async () => (await market()).leases.find((l) => l.path === `${PARENT}/shop`), was = await lease();
   await page.fill("#more", "1"); await page.click("#renew");
-  await until("the renewal", async () => (await lease()).until === was.until + 300n, 60); say("renewed one period:", await text("#renewNote"));
+  await until("the renewal", async () => { const now = await lease(); if (now?.until !== was.until + 300n) throw new Error(`page says "${await text("#renewNote")}"; lease ${was.text} is now ${now?.text}, market at ${(await market()).height}`); return true; }, 60); say("renewed one period:", await text("#renewNote"));
 
   // Another tab's launch of the same name, beaten to it.
   await page.evaluate(([k, key, genesis]) => localStorage.setItem(k, JSON.stringify([{ key, genesis, until: "999999n", height: "1n" }])), [`lodger:${MARKET}:leases`, was.key, first[0][1]]);

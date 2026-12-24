@@ -10,7 +10,7 @@
 // Another miner runs only to bring up Nexus/testnet and the market's genesis.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, openSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -141,7 +141,7 @@ try {
   await assert.rejects(lease("Nexus/testnet/second", 1n), /only renewals/);
   say(`sold ${APP} to market block ${first.until}; full, so renewals only`);
   await until("its genesis taken off the market", async () => !(await (await read()).left(host.address)).length, 240);
-  assert.ok(existsSync(join(genesisDir, `${first.cid}.json`)), "the host keeps its own copy");
+  assert.ok(readdirSync(genesisDir).some((f) => f.startsWith(first.cid)), "the host keeps its own copy");
   const m1 = await read(), renewal = renewLease({ m: m1, lease: await at(APP), terms: m1.offers.get(host.address), payer: bank.address });
   await send(renewal); await until("the renewal", async () => (await at(APP)).until === renewal.until, 120);
 
@@ -162,7 +162,7 @@ try {
 
   // ---- the lease ends ----
   await until("the chain dropped, its lease gone, new chains taken", async () => !hosted(APP) && !(await at(APP)) && (await offerNow()).sells === "new", 900);
-  await until("its genesis let go of", async () => !existsSync(join(genesisDir, `${first.cid}.json`)), 30);
+  await until("its genesis let go of", async () => !readdirSync(genesisDir).some((f) => f.startsWith(first.cid)), 30);
   await until("the node to stop running it", async () => r.api("/api/block/0", APP).then(() => false, (e) => e.status === 404), 30);
   say(`${APP} ended: dropped, and the offer takes new chains again`);
 
