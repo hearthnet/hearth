@@ -6,6 +6,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
 
 /** Where each tool's release tarball is: a URL template with {version} and {platform}. */
@@ -121,11 +122,23 @@ export async function installTools({ home, platform = platformName(), fetchImpl 
 }
 
 /** The root of the node Hearth runs, made the first time (`lattice init`). */
-export function initManagedNode({ home, lattice }) {
-  const root = managedRoot(home);
+export async function initManagedNode({ home, lattice, free = freePort }) {
+  const root = managedRoot(home), config = join(root, "lattice.json");
   mkdirSync(root, { recursive: true });
-  if (!existsSync(join(root, "lattice.json"))) execFileSync(lattice, ["init", "--root", root], { stdio: "ignore" });
+  if (!existsSync(config)) {
+    execFileSync(lattice, ["init", "--root", root], { stdio: "ignore" });
+    // Beside another node on this machine, the usual ports are taken.
+    const made = JSON.parse(readFileSync(config, "utf8")), listen = await free(made.listen ?? 4001), rpc = await free(made.rpc ?? 8080);
+    if (listen !== made.listen || rpc !== made.rpc) writeFileSync(config, `${JSON.stringify({ ...made, listen, rpc }, null, 2)}\n`);
+  }
   return root;
+}
+
+/** The first port nothing listens on, of `port` and every tenth after it. */
+export async function freePort(port) {
+  const open = (p) => new Promise((ok) => { const s = createServer(); s.once("error", () => ok(false)); s.listen(p, () => s.close(() => ok(true))); });
+  for (let p = port; p < port + 200; p += 10) if (await open(p)) return p;
+  throw new Error(`no free port from ${port} to ${port + 190}`);
 }
 
 /**
@@ -167,7 +180,7 @@ function watchExit() {
  * 75 to be started again). Resolves once it answers.
  */
 export async function runManagedNode({ home, lattice, log = console.log, timeoutMs = 180_000, pollMs = 500 }) {
-  const root = initManagedNode({ home, lattice });
+  const root = await initManagedNode({ home, lattice });
   if (await nodeAnswers(root)) return { root, stop: () => {}, owned: false, running: () => false };
   const logFile = join(root, "node.log");
   let child, exited, stopping = false;

@@ -61,8 +61,8 @@ import { DEFAULT_MARKET, DEFAULT_TERMS, PROMISE_PERCENT, WHY_SELL, offerTerms, D
   installedSeller, nodeSecret, nodeVersion, markClosing, markReopen, offerSent, onPath, sponsorBooks, operatorRPC, parseAmount, rpcPort,
   sellerFiles, serviceUnits, sweep, waitSynced } from "../host/hearth.mjs";
 import { sponsorAnswers, sponsorBinary, sponsorStorage, unpin } from "../host/sponsor.mjs";
-import { initManagedNode, installTools, keepManagedNode, managedRoot, nodeAnswers, runManagedNode, TUNNEL } from "../host/runtime.mjs";
-import { openTunnel, PUBLIC_READ_PORT, startProxy } from "../host/public.mjs";
+import { freePort, initManagedNode, installTools, keepManagedNode, managedRoot, nodeAnswers, runManagedNode, TUNNEL } from "../host/runtime.mjs";
+import { PUBLIC_READ_PORT, announce, openTunnel, startProxy, unannounce } from "../host/public.mjs";
 import { REMOTE_STORAGE, paidChains, promiseLines, report } from "../host/status.mjs";
 import { stop } from "../host/stop.mjs";
 import { miner } from "../host/pace.mjs";
@@ -140,8 +140,10 @@ async function nodeRoot({ create = false, install = false } = {}) {
   a.lattice ??= (await tools()).lattice;
   if (create) {
     // Public (read by anyone through the tunnel, taking their writes) or not, set before the node starts.
-    initManagedNode({ home, lattice: a.lattice });
+    await initManagedNode({ home, lattice: a.lattice });
     a.public ??= defaultPublic();
+    // The last tunnel's address, dead now; the next one's is announced once it is up. A node that runs already keeps it till then.
+    if (!(await nodeAnswers(root))) unannounce({ lattice: a.lattice, root });
     // The port the tunnel uses is Hearth's to open and close: opened for --public (and a mark left), closed
     // when not public if Hearth opened it (or --key-only says so); one the operator set stays.
     const mark = join(root, "hearth/public-port");
@@ -150,8 +152,9 @@ async function nodeRoot({ create = false, install = false } = {}) {
       let set = false;
       try { set = execFileSync(a.lattice, ["config", "get", "publicRead", "--root", root], { encoding: "utf8" }).trim() !== ""; } catch {}
       if (!set) { mkdirSync(dirname(mark), { recursive: true }); writeFileSync(mark, "opened by hearth sell for its tunnel\n"); }
-      execFileSync(a.lattice, ["config", "set", `publicRead=${PUBLIC_READ_PORT}`, "publicSubmit=true", "--root", root], { stdio: "ignore" });
+      execFileSync(a.lattice, ["config", "set", ...(set ? [] : [`publicRead=${await freePort(PUBLIC_READ_PORT)}`]), "publicSubmit=true", "--root", root], { stdio: "ignore" });
     } else if (a["key-only"] || existsSync(mark)) {
+      unannounce({ lattice: a.lattice, root });
       execFileSync(a.lattice, ["config", "unset", "publicRead", "publicSubmit", "--root", root], { stdio: "ignore" });
       rmSync(mark, { force: true });
     }
@@ -485,6 +488,7 @@ try {
     tunnel = await openTunnel({ bin: cloudflared, port: proxy.port, log: (line) => console.log(line) });
     a["sponsor-url"] = `${tunnel.url}/sponsor`;
     console.log(`public at ${tunnel.url}: the node's public read port, and its sponsor at /sponsor (a Cloudflare quick tunnel to this machine: a new URL each start)`);
+    await announce({ lattice: a.lattice, root, url: tunnel.url, log: (line) => console.log(line), answers: () => nodeAnswers(root) });
   }
 
   const t = { ...DEFAULT_TERMS, ...Object.fromEntries(["price", "period", "throughput", "storage"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])) };

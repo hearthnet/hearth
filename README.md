@@ -185,7 +185,10 @@ sets the node's public read port (`publicRead` 8082, taking writes), runs a
 local proxy that serves that port and the sponsor under `/sponsor`, and opens
 a Cloudflare quick tunnel to it (cloudflared, pinned and checked like the
 node; no account). It prints the tunnel's `https://….trycloudflare.com` URL,
-which changes each time it starts; nothing on the market names it. With a
+which changes each time it starts, and has the node announce it
+(`publicReadURL`; the node restarts for it, a few seconds): pages find a
+chain's hosts by what nodes announce. A `publicReadURL` you set yourself
+stays. With a
 node of your own (`--root`, or one found beside), the tunnel is `--public`,
 and the node must already have `publicRead` and `publicSubmit` set; Hearth
 says how.

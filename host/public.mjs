@@ -3,8 +3,10 @@
 // sponsor behind one origin, and a Cloudflare quick tunnel (no account)
 // gives that origin an https URL.
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
+import { dirname, join } from "node:path";
 
 // Hop-by-hop headers (RFC 9110 §7.6.1): about one connection, never forwarded.
 const HOP = new Set(["connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"]);
@@ -90,4 +92,42 @@ export async function openTunnel({ bin, port, log = () => {}, delaysMs = [15_000
       await new Promise((r) => setTimeout(r, delaysMs[i]));
     }
   }
+}
+
+/** What Hearth last had the node announce, so an operator's own URL is told from it. */
+const announcedFile = (root) => join(root, "hearth/public-url");
+const announced = (root) => { try { return readFileSync(announcedFile(root), "utf8").trim(); } catch { return undefined; } };
+
+/**
+ * Has the node at `root` announce `url` as where its chains are read
+ * (`publicReadURL`): a page finds a chain's hosts by it, so without it
+ * nobody's browser finds what this host serves. The node takes it when it
+ * restarts, a few seconds. A URL the operator set stays. Resolves to the URL
+ * announced. `run(...args)` is the `lattice` command.
+ */
+export async function announce({ lattice, root, url, log = () => {}, answers = async () => true, run = (...args) => execFileSync(lattice, [...args, "--root", root], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }), everyMs = 500, timeoutMs = 60_000 }) {
+  let now;
+  try { now = run("config", "get", "publicReadURL").trim().replace(/^"|"$/g, "") || undefined; } catch { /* not set */ }
+  if (now !== undefined && now !== announced(root)) { log(`the node announces ${now}, as you set it, not the tunnel`); return now; }
+  if (now === url) return url;
+  mkdirSync(dirname(announcedFile(root)), { recursive: true });
+  writeFileSync(announcedFile(root), `${url}\n`);
+  run("config", "set", `publicReadURL=${url}`);
+  run("restart");
+  for (const end = Date.now() + timeoutMs; !(await answers());) {
+    if (Date.now() > end) throw new Error("the node did not come back after it was given its public URL: see its log");
+    await new Promise((r) => setTimeout(r, everyMs));
+  }
+  log(`the node announces ${url}, so pages find the chains it hosts`);
+  return url;
+}
+
+/** Takes back the URL `announce` set, if it is still the node's: the tunnel it named is gone. */
+export function unannounce({ lattice, root, run = (...args) => execFileSync(lattice, [...args, "--root", root], { stdio: "ignore" }) }) {
+  if (!existsSync(announcedFile(root))) return;
+  const was = announced(root);
+  let now;
+  try { now = JSON.parse(readFileSync(join(root, "lattice.json"), "utf8")).publicReadURL; } catch { /* below */ }
+  if (now === was) run("config", "unset", "publicReadURL");
+  rmSync(announcedFile(root), { force: true });
 }

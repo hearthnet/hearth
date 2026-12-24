@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { installTools, nodeAnswers, platformName, runManagedNode } from "../host/runtime.mjs";
+import { freePort as freeFrom, initManagedNode, installTools, nodeAnswers, platformName, runManagedNode } from "../host/runtime.mjs";
 
 const BIN = new URL("../bin/hearth.mjs", import.meta.url).pathname;
 const run = (args, { cwd, home }) => new Promise((ok) => execFile(process.execPath, [BIN, ...args], { cwd, env: { ...process.env, HOME: home } }, (error, stdout, stderr) => ok({ code: error?.code ?? 0, out: stdout + stderr })));
@@ -111,7 +111,7 @@ case "$1" in
 esac
 `);
   chmodSync(lattice, 0o755);
-  await assert.rejects(runManagedNode({ home, lattice, log: () => {}, pollMs: 50 }), (e) => /older Lattice node.*hearth@3\.2\.0 sell.*move that folder/.test(e.message) && !/wipe/.test(e.message));
+  await assert.rejects(runManagedNode({ home, lattice, log: () => {}, pollMs: 50 }), (e) => /older Lattice node.*hearth#v3\.2\.0 sell.*move that folder/.test(e.message) && !/wipe/.test(e.message));
   assert.ok(existsSync(chains));
 });
 
@@ -209,4 +209,17 @@ process.on("SIGTERM", () => { fs.rmSync(cookie, { force: true }); process.exit(0
   kept.stop();
   assert.equal(starts, 2);
   assert.ok(up);
+});
+
+test("a new node takes the usual ports, or free ones beside another node; one already made keeps its own", async () => {
+  const lattice = join(temp(), "lattice");
+  writeFileSync(lattice, '#!/bin/sh\necho \'{"listen":4001,"rpc":8080}\' > "$3/lattice.json"\n'); chmodSync(lattice, 0o755);
+  const config = (root) => JSON.parse(readFileSync(join(root, "lattice.json"), "utf8"));
+  assert.deepEqual(config(await initManagedNode({ home: temp(), lattice, free: async (p) => p })), { listen: 4001, rpc: 8080 });
+  const home = temp(), root = await initManagedNode({ home, lattice, free: async (p) => p + 10 });
+  assert.deepEqual(config(root), { listen: 4011, rpc: 8090 });
+  await initManagedNode({ home, lattice, free: async (p) => p + 20 }); assert.deepEqual(config(root), { listen: 4011, rpc: 8090 });
+  const { createServer } = await import("node:net"), taken = createServer(); await new Promise((ok) => taken.listen(0, ok));
+  const { port } = taken.address(); if (port < 65_000) assert.notEqual(await freeFrom(port), port);
+  taken.close();
 });

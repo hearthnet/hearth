@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { openTunnel, startProxy, startTunnel } from "../host/public.mjs";
+import { announce, openTunnel, startProxy, startTunnel, unannounce } from "../host/public.mjs";
 import { installTools } from "../host/runtime.mjs";
 
 const temp = () => mkdtempSync(join(tmpdir(), "hearth-public-"));
@@ -109,4 +109,45 @@ test("a quick tunnel Cloudflare refuses for now is tried again, then the last fa
   n = 0;
   await assert.rejects(openTunnel({ start: async () => { n++; throw new Error("boom"); }, delaysMs: [1, 1] }), /boom/);
   assert.equal(n, 3, "the first try and one per wait");
+});
+
+/** A `lattice` command over a config held here, and what it was asked. */
+function latticeOf(root, config = {}) {
+  const asked = [];
+  const save = () => writeFileSync(join(root, "lattice.json"), JSON.stringify(config));
+  save();
+  return { asked, config, run: (...args) => {
+    asked.push(args.join(" "));
+    const [verb, how, what] = args;
+    if (how === "get") { if (config[what] === undefined) throw new Error("not set"); return `${JSON.stringify(config[what])}\n`; }
+    if (how === "set") { const at = what.indexOf("="); config[what.slice(0, at)] = what.slice(at + 1); save(); }
+    if (how === "unset") { delete config[what]; save(); }
+    return "";
+  } };
+}
+
+test("the node is told the tunnel's address, once for each, and restarts to announce it", async () => {
+  const root = temp(), l = latticeOf(root), A = "https://a.trycloudflare.com", B = "https://b.trycloudflare.com";
+  let down = 0;
+  const answers = async () => down-- <= 0;
+  down = 3;
+  assert.equal(await announce({ root, url: A, run: l.run, answers, everyMs: 1 }), A);
+  assert.deepEqual(l.asked, ["config get publicReadURL", `config set publicReadURL=${A}`, "restart"]);
+  assert.ok(down < 0, "it waited for the node");
+  l.asked.length = 0;
+  await announce({ root, url: A, run: l.run, answers }); assert.deepEqual(l.asked, ["config get publicReadURL"], "nothing to change");
+  await announce({ root, url: B, run: l.run, answers }); assert.equal(l.config.publicReadURL, B, "a new tunnel, a new address");
+  unannounce({ root, run: l.run }); assert.equal(l.config.publicReadURL, undefined);
+  l.asked.length = 0; unannounce({ root, run: l.run }); assert.deepEqual(l.asked, [], "nothing of ours to take back");
+  await assert.rejects(announce({ root, url: A, run: l.run, answers: async () => false, everyMs: 1, timeoutMs: 5 }), /did not come back/);
+});
+
+test("an address the operator announces is left alone", async () => {
+  const root = temp(), MINE = "https://reads.example.org", l = latticeOf(root, { publicReadURL: MINE });
+  assert.equal(await announce({ root, url: "https://a.trycloudflare.com", run: l.run }), MINE);
+  unannounce({ root, run: l.run });
+  assert.equal(l.config.publicReadURL, MINE); assert.deepEqual(l.asked, ["config get publicReadURL"]);
+  // Set by them over one of ours.
+  l.config.publicReadURL = undefined; await announce({ root, url: "https://a.trycloudflare.com", run: l.run });
+  l.run("config", "set", `publicReadURL=${MINE}`); unannounce({ root, run: l.run }); assert.equal(l.config.publicReadURL, MINE);
 });
