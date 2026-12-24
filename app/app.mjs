@@ -18,13 +18,14 @@ import { moduleCID, isAddress, burnAddress, pathFromNexus } from "../client/reco
 import { volumeLoader } from "../client/state.mjs";
 import { snippet } from "./snippet.mjs";
 import { uniqueNodes, nodesNow, chooseAnchor, disagreeMessage, blocksTime, CHECKPOINT_AFTER, WALK } from "./anchor.mjs";
-import { launchAttempt, launchCheck, offersFor, standing } from "./launch.mjs";
+import { launchAttempt, launchCheck, offersFor, renewalStanding, standing } from "./launch.mjs";
+import { DISMISSED, confirmSale, runPurchase as purchase } from "./purchase.mjs";
 import { STATES, recordOf } from "./record.mjs";
 import { patientFetch } from "./patient.mjs";
-import { chainSpec, mintGenesis, BLOCK_REWARD } from "./genesis.mjs";
+import { chainSpec, genesisRefused, mintGenesis, BLOCK_REWARD } from "./genesis.mjs";
 import { once } from "./once.mjs";
 import { formatRate } from "../client/mining.mjs";
-import { recordsBody, receiptBody, withdrawalBody, depositBody, submit, keyFileJSON } from "../client/tx.mjs";
+import { recordsBody, depositBody, submit, keyFileJSON } from "../client/tx.mjs";
 
 // The browser SDK a buyer's page loads: this repository's vendored copy
 // (vendor/lattice-browser.js) at a release tag. null until a tag holds it;
@@ -60,9 +61,9 @@ const declared = (chainPath) => declaredNodes(sdk, cfg.entry, chainPath);
  * takes transactions (the app reads from and sends to one node) and whose
  * market has the market's genesis; none, the entry.
  */
+const marketGenesis = params.get("genesis") ?? (cfg.market === HEARTH_MARKET.path ? HEARTH_MARKET.genesis : undefined);
 async function findNode() {
-  const market = cfg.market.split("/");
-  const genesis = params.get("genesis") ?? (cfg.market === HEARTH_MARKET.path ? HEARTH_MARKET.genesis : undefined);
+  const market = cfg.market.split("/"), genesis = marketGenesis;
   const hosts = await declared(cfg.market);
   const fastest = (some) => Promise.any(some.map(async ({ url }) => {
     if (genesis && (await new sdk.NodeClient(url, market).chainInfo(AbortSignal.timeout(5_000))).genesisHash !== genesis) throw new Error("another chain");
@@ -114,7 +115,8 @@ const store = {
       return v === null ? d : JSON.parse(v);
     } catch { return d; }
   },
-  set(k, v) { try { localStorage.setItem(store.name(k), JSON.stringify(v, (_, x) => (typeof x === "bigint" ? `${x}n` : x))); } catch {} },
+  /** Whether it was kept: a browser may refuse. */
+  set(k, v) { try { localStorage.setItem(store.name(k), JSON.stringify(v, (_, x) => (typeof x === "bigint" ? `${x}n` : x))); return true; } catch { return false; } },
 };
 const revive = (o) => JSON.parse(JSON.stringify(o), (_, v) => (typeof v === "string" && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v));
 const duration = (blocks) => {
@@ -129,18 +131,27 @@ const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const hostName = (host) => { const k = host.replace(/^bafyrei/, ""); return `${k.slice(0, 8)}…${k.slice(-8)}`; };
 
 // ---- the account: one key in this browser ----
-let me = (() => {
+const savedAccount = () => {
   const hex = store.get("key");
   if (typeof hex !== "string" || !/^[0-9a-f]{64}$/.test(hex)) return null;
   const privateKey = sdk.hexToBytes(hex);
   return { privateKey, address: sdk.accountFromPrivateKey(privateKey).address };
-})();
-function makeAccount() {
-  const privateKey = sdk.generatePrivateKey();
-  store.set("key", sdk.bytesToHex(privateKey));
+};
+let me = savedAccount();
+/** Uses `privateKey` from now on, once this browser keeps it: coin sent to a key that is not kept is lost. */
+function useKey(privateKey) {
+  const hex = sdk.bytesToHex(privateKey);
+  if (!store.set("key", hex) || store.get("key") !== hex) throw new Error("This browser does not let this page keep a key, so any coin sent to it would be lost. Allow site data for this page, or leave private browsing.");
   me = { privateKey, address: sdk.accountFromPrivateKey(privateKey).address };
+}
+/** This browser's account: the one another tab made meanwhile, else a new one. */
+function makeAccount() {
+  me = savedAccount();
+  if (!me) useKey(sdk.generatePrivateKey());
   return me;
 }
+// Another tab made the account this one lacks.
+addEventListener("storage", (e) => { if (e.key === store.name("key") && !me && (me = savedAccount())) { loadBalances(); route(); } });
 const keyFile = () => keyFileJSON(sdk, me.privateKey);
 
 const balances = { market: null, parent: null, at: 0 };
@@ -163,6 +174,8 @@ async function loadMarket(force = false) {
   loading ??= (async () => {
     // Another policy's records would read as no offers and no leases.
     if (!policyRuns) {
+      const { genesisHash } = await r.api("/api/chain/info", cfg.market);
+      if (marketGenesis && genesisHash !== marketGenesis) throw new Error(`it serves another chain at ${cfg.market}, not the market`);
       const wrong = leaseMismatch(await r.spec(cfg.market), cfg.market);
       if (wrong) throw new Error(wrong);
       policyRuns = true;   // kept only once read and right: a failed read is tried again
@@ -184,6 +197,8 @@ const hostedBy = (m, host) => m.leases.filter((l) => l.host === host && l.live);
 const checkOnce = once();
 /** The most blocks read of one chain, and chains read of one host, unasked. */
 const MAX_BLOCKS = 200, MAX_CHAINS = 3;
+/** How long one chain's check may take, in ms: a host can't hide a record by not answering. */
+const MOST_CHECK = 90_000;
 
 const readers = new Map();
 const readerAt = (node) => { if (!readers.has(node)) readers.set(node, reader(sdk, node, { fetchImpl })); return readers.get(node); };
@@ -202,7 +217,7 @@ const chainGot = (path, genesis) => checkOnce(`got ${path} ${genesis}`, async ()
 /** A lease's chain against its promise: `{ state, rate, last, started }` (app/record.mjs, `STATES`). */
 async function check(m, lease) {
   try {
-    const got = await chainGot(lease.path, lease.genesis);
+    const got = await Promise.race([chainGot(lease.path, lease.genesis), sleep(MOST_CHECK).then(() => { throw new Error("its nodes took too long to answer"); })]);
     return { ...got, state: promiseState(got, lease.hashrate) };
   } catch (e) {
     // The host takes a genesis off the market once its chain runs.
@@ -219,7 +234,13 @@ const recordFor = async (m, host) => recordOf(await Promise.all(sampleOf(m, host
 const statePill = (state) => `<span class="pill ${STATES[state].pill}">${STATES[state].label}</span>`;
 const ago = (ms) => { const s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 120 ? `${s} s ago` : s < 7200 ? `${Math.round(s / 60)} min ago` : s < 172_800 ? `${Math.round(s / 3600)} hours ago` : `${Math.round(s / 86_400)} days ago`; };
 
-const fee = async (chain) => BigInt((await r.api("/api/chain/info", chain).catch(() => ({}))).minRelayFee ?? 1);
+/** The most this page pays for a transaction, whatever its node asks. */
+const MOST_FEE = 100n;
+const fee = async (chain) => {
+  const asked = BigInt((await r.api("/api/chain/info", chain).catch(() => ({}))).minRelayFee ?? 1);
+  if (asked > MOST_FEE) throw new Error(`${cfg.node} asks a fee of ${fmt(asked)} coin on ${chain}, more than the ${fmt(MOST_FEE)} this page pays. Nothing was paid.`);
+  return asked;
+};
 
 /** Sign and send, retrying refusals a later block may clear; `onRetry` hears why. */
 async function send(build, { tries = 60, onRetry } = {}) {
@@ -358,7 +379,7 @@ async function viewLaunch(view, _, current) {
     ...Object.fromEntries(SIZE_FIELDS.map((f) => [f, $(`#${f}`).value])) });
   // Hearth coin for sale: a buyer short of it pays in the parent's coin, and Launch buys it first.
   let forSale = [];
-  const readSales = async () => { forSale = (await r.deposits(cfg.market)).filter((x) => x.amountDeposited > marketFee); };
+  const readSales = async () => { forSale = (await r.deposits(cfg.market, { limit: MOST_SALES })).filter((x) => x.amountDeposited > marketFee); };
   readSales().then(() => current() && refresh()).catch(() => {});
   /** The cheapest sale that covers `short`: a purchase lands the sale less the withdrawal's fee. */
   const dealFor = (short) => forSale.filter((x) => x.amountDeposited - marketFee >= short && x.demander !== me?.address)
@@ -382,7 +403,9 @@ async function viewLaunch(view, _, current) {
     refresh();
   };
 
+  let dealShown;   // the sale Launch was shown to buy, whose price is the most it pays
   const refresh = () => {
+    dealShown = undefined;
     const now = read();
     store.set("draft", now);
     $("#customRules").hidden = rules() !== "custom";
@@ -446,6 +469,7 @@ async function viewLaunch(view, _, current) {
       else if (hasParent < pay) { note.innerHTML = `<div class="notice">This costs <b>${fmt(pay)} ${esc(parentCoin)}</b>${me ? `; you have ${fmt(hasParent)}` : ""}. ${me ? "" : "Launching makes an account in this browser. "}<a href="#/coin">Get ${esc(parentCoin)}</a></div>`; button.disabled = true; }
       else {
         const landed = deal.amountDeposited - marketFee, left = have + landed - need;
+        dealShown = deal;
         note.innerHTML = `<p class="small muted">This costs <b>${fmt(pay)} ${esc(parentCoin)}</b>: Launch buys ${fmt(landed)} ${coinName} with it (the cheapest sale that covers this), then pays ${offers.length > 1 ? "the hosts" : "the host"}${left > 0n ? `; the ${fmt(left)} left over stays in your account` : ""}. It takes a few minutes. There are no refunds: <a href="#/hosts">check ${offers.length > 1 ? "each host's" : "the host's"} record</a> first.</p>`;
       }
     }
@@ -487,11 +511,25 @@ async function viewLaunch(view, _, current) {
     if (Date.now() - repicked < 1500) return;   // the hosts changed under the pointer: let the buyer see them
     const { offers, path, periods, now, mods, nameOK, cost } = refresh();
     if (!offers.length || !nameOK || !priced.spec) return;
-    const spec = priced.spec;
-    if (!me) makeAccount();
+    const spec = priced.spec, agreed = dealShown;
     const button = $("#launch");
     button.disabled = true; launchInFlight = true; lastError = null;
     try {
+      if (!me) makeAccount();
+      // The genesis on the parent's state now, refused before anything is paid if no node would run it.
+      const mint = async (parent) => {
+        const { buildChildGenesis } = await genesisBuilder();
+        const tip = await parent.tip(now.parent);
+        // Never ahead of the parent's own clock: a node holds a genesis from the future until its time comes.
+        const timestamp = Math.min(Date.now(), Number(tip.block.timestamp));
+        const { value } = mintGenesis(buildChildGenesis, { spec, path, premineTo: me.address, modules: mods, parentStateCID: tip.block.postStateCID, timestamp });
+        const why = genesisRefused(sdk, { value, path });
+        if (why) throw new Error(`No node would run this chain: ${why}. Nothing was paid.`);
+        return value;
+      };
+      button.textContent = "Checking your chain…";
+      const parent = await readerOf(now.parent);
+      await mint(parent);
       // Short of Hearth coin: buy it first (Buy coin's own purchase, shown here). Whatever happens
       // after, the coin bought stays in this browser's account.
       await loadBalances();
@@ -502,6 +540,8 @@ async function viewLaunch(view, _, current) {
         await readSales();
         const deal = dealFor(missing);
         if (!deal) throw new Error(`Nobody is selling ${fmt(missing)} ${coinName} right now.`);
+        // Never more than the price on the page: a sale it showed may be gone, or a balance changed.
+        if (!agreed || deal.amountDemanded > agreed.amountDemanded) throw new Error("The price changed since you saw it, so nothing was paid. Check the new one below and press the button again.");
         button.textContent = "Buying coin…";
         await buy(deal);
         if (buying?.step !== "done") throw new Error(buying?.error ?? "Buying coin did not finish.");
@@ -514,16 +554,13 @@ async function viewLaunch(view, _, current) {
       }
       // The name: not already a chain under the parent, nor paid for by someone else.
       button.textContent = "Checking the name…";
-      const parent = await readerOf(now.parent);
       if (await parent.hasChild(now.parent, now.name)) throw new Error(`${path} is already a chain; pick another name.`);
       // Each host's terms exactly as the buyer was shown them (`m`, this page's read), and as they stand now.
       const picked = offers.map((x) => ({ host: x.host, terms: m.offers.get(x.host) }));
       launchCheck({ m: await loadMarket(true), chosen: picked, payer: me.address, path, name: hostName });
       // The genesis, on the parent's state now.
       button.textContent = "Making your chain…";
-      const { buildChildGenesis } = await genesisBuilder();
-      const tip = await parent.tip(now.parent);
-      const { value } = mintGenesis(buildChildGenesis, { spec, path, premineTo: me.address, modules: mods, parentStateCID: tip.block.postStateCID });
+      const value = await mint(parent);
       button.textContent = offers.length > 1 ? "Paying the hosts…" : "Paying the host…";
       let sent;
       // One transaction pays every host (app/launch.mjs).
@@ -543,6 +580,9 @@ async function viewLaunch(view, _, current) {
     }
   };
 }
+
+/** The most entries of the market's sales read, spent ones included. */
+const MOST_SALES = 5000;
 
 // ---- Buy coin: the main way to get coin ----
 let buying = null;
@@ -579,11 +619,11 @@ async function viewCoin(view, _, current) {
          <div class="card soft"><p class="muted small">Your address</p><p class="mono" style="margin-top:6px">${esc(me.address)}</p></div></div>
          ${need > 0n ? `<div class="notice info">You need ${fmt(need)} more ${coinName} to launch your chain.</div>` : ""}`
       : `<div class="notice info">Buying makes an account in this browser. Its key stays here; you can download it from <a href="#/wallet">your account</a>. <button class="btn small primary" id="make">Make an account</button></div>`;
-    $("#make")?.addEventListener("click", () => { makeAccount(); loadBalances().then(you); you(); });
+    $("#make")?.addEventListener("click", () => { try { makeAccount(); } catch (e) { $("#you").insertAdjacentHTML("beforeend", `<div class="notice bad">${esc(e.message)}</div>`); return; } loadBalances().then(you); you(); });
   };
   you();
   const list = async () => {
-    const deposits = (await r.deposits(cfg.market)).filter((d) => d.amountDeposited > 0n);
+    const deposits = await r.deposits(cfg.market, { limit: MOST_SALES }), partial = !deposits.complete;
     deposits.sort((a, b) => (a.amountDemanded * b.amountDeposited < b.amountDemanded * a.amountDeposited ? -1 : 1));
     if (!current()) return;
     $("#deposits").innerHTML = deposits.length === 0
@@ -595,7 +635,8 @@ async function viewCoin(view, _, current) {
             <td class="mono">${esc(short(d.demander))}${me && d.demander === me.address ? ` <span class="pill">yours</span>` : ""}</td>
             <td style="text-align:right"><button class="btn small ${need > 0n && d.amountDeposited >= need ? "primary" : ""}" data-buy="${i}" ${(me && !afford) || buying ? "disabled" : ""} title="${me && !afford ? `You need ${fmt(d.amountDemanded + 1n)} ${esc(parentCoin)}` : ""}">Buy</button></td></tr>`;
         }).join("")}</tbody></table></div>`;
-    for (const b of document.querySelectorAll("[data-buy]")) b.onclick = () => buy(deposits[Number(b.dataset.buy)]);
+    if (partial) $("#deposits").insertAdjacentHTML("beforeend", `<p class="small muted">Only part of the market's sales could be read; there may be others.</p>`);
+    for (const b of document.querySelectorAll("[data-buy]")) b.onclick = () => buy(deposits[Number(b.dataset.buy)]).catch((e) => { $("#pending").innerHTML = `<div class="notice bad">${esc(e.message)}</div>`; });
   };
   $("#reload").onclick = () => list().catch(() => {});
   await list();
@@ -607,7 +648,7 @@ async function viewCoin(view, _, current) {
   showEarning();
   if ($("#grind")) $("#grind").onclick = () => {
     if (earning) { earning.stop(); return; }
-    if (!me) { makeAccount(); you(); }
+    if (!me) { try { makeAccount(); } catch (e) { $("#grindStatus").textContent = e.message; return; } you(); }
     startEarning();
   };
 
@@ -762,67 +803,44 @@ function startEarning() {
   })();
 }
 
-/** A purchase, resumed after a reload: pay on the parent, wait for the receipt, take the coin. */
+/** Buys `deposit` (app/purchase.mjs), saved so a reload takes it up again. */
 async function buy(deposit) {
   if (!me) makeAccount();
-  buying = { deposit, step: "pay", started: Date.now() };
-  store.set("buying", buying);
+  // One at a time in this browser, other tabs too: a second would replace what is known of the first.
+  const other = store.get("buying", null);
+  if (other && other.step !== "done") { buying ??= revive(other); showPending(); throw new Error("Finish or dismiss your other coin purchase first."); }
+  buying = { deposit, buyer: me.address, step: "pay", started: Date.now() };
+  if (!store.set("buying", buying)) { buying = null; throw new Error("This browser does not let this page keep its place in a purchase, so nothing was paid."); }
   showPending();
   await runPurchase();
 }
+/** Reads of the sale `d` from the market's other nodes, or none to ask where the buyer chose the node. */
+async function confirmed(d) {
+  if (params.get("node")) return;
+  const here = new URL(cfg.node).origin, others = (await declared(cfg.market)).filter(({ url }) => new URL(url).origin !== here);
+  await confirmSale(d, others.map(({ url }) => async () => {
+    if (marketGenesis && (await new sdk.NodeClient(url, marketPath).chainInfo(AbortSignal.timeout(5_000))).genesisHash !== marketGenesis) throw new Error("another chain");
+    return Promise.race([readerAt(url).deposit(cfg.market, d), sleep(20_000).then(() => { throw new Error("no answer"); })]);
+  }));
+}
 async function runPurchase() {
-  const p = buying;
-  const d = p.deposit;
-  const status = (msg) => { p.message = msg; store.set("buying", p); showPending(); };
+  const p = buying, alive = () => buying === p;
+  p.buyer ??= me?.address;
   try {
-    if (p.step === "pay") {
-      status("Paying the seller…");
-      await send(async () => {
-        const { nonce } = await r.account(parentPath, me.address);
-        // Kept, so the same payment can be sent again if a node drops it.
-        p.pay = { nonce: String(nonce), fee: String(await fee(parentPath)) };
-        return receiptBody({ buyer: me.address, nonce, parentPath: parentPath.split("/"), directory, deposit: d, fee: BigInt(p.pay.fee) });
-      });
-      p.sentAt = Date.now();
-      p.step = "receipt"; status("Waiting for your payment to be in a block…");
-    }
-    if (p.step === "receipt") {
-      for (;;) {
-        const who = await r.receipt(parentPath, directory, d).catch(() => undefined);
-        if (who === me.address) break;
-        if (who) throw new Error("Someone else paid for this sale first. Your coin was not spent unless your payment landed; check your balance.");
-        // Not in a block after two minutes and its nonce still unused: a node
-        // may have dropped it from its pool, so send the same payment again
-        // (same nonce, so it can only land once).
-        if (p.pay && Date.now() - (p.sentAt ?? 0) > 120_000) {
-          const { nonce } = await r.account(parentPath, me.address).catch(() => ({ nonce: -1n }));
-          if (nonce >= 0n && nonce <= BigInt(p.pay.nonce)) {
-            const body = receiptBody({ buyer: me.address, nonce: BigInt(p.pay.nonce), parentPath: parentPath.split("/"), directory, deposit: d, fee: BigInt(p.pay.fee) });
-            await submit(sdk, cfg.node, body, me.privateKey).catch(() => {});
-            status("Still waiting for a block; sent your payment again.");
-          }
-          p.sentAt = Date.now(); store.set("buying", p);
-        }
-        await sleep(5000);
-      }
-      p.step = "take"; status("Taking your coin on the market chain…");
-    }
-    if (p.step === "take") {
-      await send(async () => {
-        const { nonce } = await r.account(cfg.market, me.address);
-        return withdrawalBody({ buyer: me.address, nonce, chainPath: marketPath, deposit: d, fee: await fee(cfg.market) });
-      }, { tries: 200, onRetry: () => status("Waiting for the market chain to see your payment…") });
-      p.step = "landing"; status("Waiting for your coin to land…");
-    }
-    if (p.step === "landing") {
-      for (;;) { const left = await r.deposit(cfg.market, d).catch(() => undefined); if (left === 0n) break; await sleep(5000); }
-      p.step = "done";
-      await loadBalances();
-      status(`Bought ${fmt(d.amountDeposited - await fee(cfg.market))} ${coinName}.`);
-      refreshYou?.();
-      if (location.hash.startsWith("#/coin")) route();
-    }
+    // Its steps are signed by the account that began it.
+    if (p.buyer !== me?.address) throw new Error(`This purchase belongs to the account ${short(p.buyer ?? "")}. Use its key file, then try again.`);
+    await purchase(p, {
+      r, market: cfg.market, parent: parentPath, fee, send, confirm: confirmed, alive, sleep,
+      resend: (body) => submit(sdk, cfg.node, body, me.privateKey),
+      save: (message) => { if (!alive()) return; p.message = message; store.set("buying", p); showPending(); },
+    });
+    await loadBalances();
+    p.message = `Bought ${fmt(p.deposit.amountDeposited)} ${coinName}, less the market's fee.`;
+    store.set("buying", p); showPending();
+    refreshYou?.();
+    if (location.hash.startsWith("#/coin")) route();
   } catch (e) {
+    if (e === DISMISSED || !alive()) return;
     p.error = e.message; store.set("buying", p); showPending();
   }
 }
@@ -836,13 +854,18 @@ function showPending() {
   el.innerHTML = `<h2>Your purchase</h2><div class="card"><p><b>${fmt(d.amountDeposited)} ${coinName}</b> for ${fmt(d.amountDemanded)} ${esc(parentCoin)}</p>
     <ol class="steps">${step(0, `Pay the seller on ${esc(parentPath)}`)}${step(1, "Your payment is in a block")}${step(2, "Take the coin on the market chain")}${step(3, "Your coin lands")}</ol>
     <p class="small ${buying.error ? "" : "muted"}" style="${buying.error ? "color:var(--bad)" : ""}">${esc(buying.error ?? buying.message ?? "")}</p>
-    ${buying.step === "done" || buying.error ? `<div class="row" style="margin-top:10px">${buying.step === "done" ? `<a class="btn primary small" href="#/">Launch an app</a>` : `<button class="btn small" id="retryBuy">Try again</button>`}<button class="btn small" id="clearBuy">Dismiss</button></div>` : ""}</div>`;
-  $("#clearBuy")?.addEventListener("click", () => { buying = null; store.set("buying", null); el.innerHTML = ""; route(); });
+    <div class="row" style="margin-top:10px">${buying.step === "done" ? `<a class="btn primary small" href="#/">Launch an app</a>` : buying.error ? `<button class="btn small" id="retryBuy">Try again</button>` : ""}<button class="btn small" id="clearBuy">Dismiss</button></div></div>`;
+  $("#clearBuy")?.addEventListener("click", () => {
+    // Paid, or maybe paid: this page is what takes the coin.
+    if (buying && buying.step !== "done" && (buying.step !== "pay" || buying.pay) && !confirm("Your payment may be in a block already. If you dismiss this, the page forgets the purchase and will not take your coin. Dismiss it?")) return;
+    buying = null; store.set("buying", null); el.innerHTML = ""; route(); });
   $("#retryBuy")?.addEventListener("click", () => { delete buying.error; runPurchase(); });
 }
 
 
 // ---- Hosts ----
+/** Hosts, and chains of one host, shown. */
+const MOST_HOSTS = 100, MOST_ROWS = 50;
 const TERMS_HINT = "What it says it takes: the largest block rate and new state a block.";
 async function viewHosts(view, _, current) {
   const m = await loadMarket();
@@ -851,7 +874,7 @@ async function viewHosts(view, _, current) {
   const s = draftSpec(d, {});
   const priced = s.error ? [] : offersFor({ terms: m.terms, parent: d.parent, spec: s.spec });
   if (!current()) return;
-  const hosts = [...new Set([...priced.map((x) => x.host), ...m.terms.keys(), ...m.leases.filter((l) => l.live).map((l) => l.host)])];
+  const every = [...new Set([...priced.map((x) => x.host), ...m.terms.keys(), ...m.leases.filter((l) => l.live).map((l) => l.host)])], hosts = every.slice(0, MOST_HOSTS);
   const row = (l) => `<tr data-lease="${esc(l.key)}"><td><span class="mono">${esc(l.path)}</span><br><span data-state><button class="btn small" data-check="${esc(l.key)}">Check</button></span></td><td class="small">${formatRate(l.hashrate)}</td><td class="small" data-got></td><td class="small" data-last></td><td class="small" data-started></td></tr>`;
   view.innerHTML = `
   <section><h1>Hosts</h1>
@@ -867,13 +890,13 @@ async function viewHosts(view, _, current) {
         <div><p class="muted small">Promises each chain</p><p class="stat">${formatRate(t.hashrate)}</p><p class="small muted">whoever mines it</p></div>` : ""}
         <div><p class="muted small">Record</p><p class="small" data-record>${leases.length ? "Checking its chains…" : ""}</p></div>
       </div>
-      ${leases.length ? `<div class="table-scroll"><table><thead><tr><th>Chain it runs</th><th>Promised</th><th>Got lately</th><th>Last block</th><th>Started</th></tr></thead><tbody>${leases.map(row).join("")}</tbody></table></div>` : ""}
+      ${leases.length ? `<div class="table-scroll"><table><thead><tr><th>Chain it runs</th><th>Promised</th><th>Got lately</th><th>Last block</th><th>Started</th></tr></thead><tbody>${leases.slice(0, MOST_ROWS).map(row).join("")}</tbody></table></div>${leases.length > MOST_ROWS ? `<p class="small muted">and ${fmt(leases.length - MOST_ROWS)} more</p>` : ""}` : ""}
       <p class="small muted">${t ? `<span title="${TERMS_HINT}">Takes up to ${fmt(t.throughput)} bytes/s of blocks and ${fmt(t.storage)} bytes of new state a block</span>, under ${t.under.map(esc).join(", ")}. ` : ""}Burned for it: <span data-burns>…</span></p>
     </div>`;
-  }).join("")}</section>
+  }).join("")}${every.length > hosts.length ? `<p class="small muted">and ${fmt(every.length - hosts.length)} more hosts</p>` : ""}</section>
   <section class="card soft small">
     <details><summary><b>How to read a host's record, and what it can't show</b></summary><div class="stack" style="margin-top:12px">
-    <p>A host promises each chain a hash rate when it is paid, and the promise is written on the market. What the chain got is read from its own blocks: up to a day of them, at most ${MAX_BLOCKS}, each checked against its CID. It counts every miner's blocks, because what protects your chain is its hash rate, not whose it is.</p>
+    <p>A host promises each chain a hash rate when it is paid, and the promise is written on the market. What the chain got is read from its own blocks: up to a day of them, at most ${MAX_BLOCKS}, each checked against its CID. The node that serves them, often the host's own, could still make them up, and a chain's age is what its first block says: a good record is a sign, not proof. It counts every miner's blocks, because what protects your chain is its hash rate, not whose it is.</p>
     <p>Nothing makes a host keep its promise: there are no refunds. If your chain gets less than it was promised, don't renew.</p>
     <p>Blocks come at random, so a chain is called below its promise only when it is further below than bad luck explains. A new chain starts at almost no difficulty, and its first blocks prove little work; until its blocks slow to near their intended pace, and for its first day at most, it is warming up.</p>
     <p>Only chains running now can be checked. A host deletes a chain when its paid time ends, so a host that let past buyers down can look like a new one: take a short record as unknown, not as good. A host can also lease chains from itself to look busy.</p>
@@ -929,6 +952,31 @@ async function viewOrders(view, _, current) {
   for (const el of view.querySelectorAll("[data-promise]")) check(m, m.leases.find((l) => l.key === el.dataset.promise)).then((c) => { if (current()) el.innerHTML = statePill(c.state); });
 }
 
+// Renewals outlive the view that sent them: what is said of each, by lease, and whether it is still in flight.
+const renewing = new Map();
+function showRenewal(key) {
+  const note = $("#renewNote"), said = renewing.get(key);
+  if (!said || note?.dataset.lease !== key) return;
+  note.textContent = said.text;
+  $("#renew").disabled = said.busy;
+}
+/** Follows a renewal until it is in a block or can't be, sending the same payment again while it is not: what to say of it. */
+async function followRenewal(sent, { address, privateKey }) {
+  renewing.set(sent.key, { text: "Sent. Waiting for it to be in a block…", busy: true }); showRenewal(sent.key);
+  for (let sentAt = Date.now(); ;) {
+    await sleep(8000);
+    try {
+      // The nonce first: a payment landing between the reads then shows in the market, not as refused.
+      const { nonce } = await r.account(cfg.market, address), m = await leaseMarket(sdk, r, cfg.market);
+      const state = renewalStanding(m, sent, nonce);
+      if (state === "paid") return `Paid: this lease now ends at market block ${fmt(sent.until)}, or later. Reload to see it.`;
+      if (state === "refused") return "Your payment was not taken: the lease or the host's terms changed first, or another payment took its place. Nothing was paid. Reload to try again.";
+      if (state === "lost") return "Your payment is still not in a block, so nothing is paid yet. If you pay again, the market takes only one of the two.";
+      if (Date.now() - sentAt > 60_000) { await submit(sdk, cfg.node, sent.body, privateKey).catch(() => {}); sentAt = Date.now(); }
+    } catch { /* a read that failed is tried again */ }
+  }
+}
+
 async function viewOrder(view, key, current) {
   const m = await loadMarket(true);
   if (!current()) return;
@@ -981,11 +1029,15 @@ async function viewOrder(view, key, current) {
   const termsNow = m.offers.get(host), t = m.terms.get(host);
   const no = t && noRenewal(lease, t, me?.address), why = !t ? "This host's offer is closed, so it sells no more time." : no ? `${no[0].toUpperCase()}${no.slice(1)}.` : undefined;
   $("#keep").innerHTML = `<h2>Keep it running</h2><p class="muted">When paid time ends, this host stops hosting the chain and deletes it. ${why ?? `Anyone can pay for more time: each period is ${duration(t.period)} for ${fmt(t.price)} ${coinName}.${t.hashrate < lease.hashrate ? ` This host now promises less: renewing lowers it from ${formatRate(lease.hashrate)} to <b>${formatRate(t.hashrate)}</b>.` : ""}`}</p>
-    ${why ? "" : `<div class="row"><div style="width:120px"><input id="more" type="number" min="1" value="7" aria-label="Periods"></div><button class="btn primary" id="renew">Pay for more</button><span class="small" id="renewNote"></span></div>`}`;
+    ${why ? "" : `<div class="row"><div style="width:120px"><input id="more" type="number" min="1" value="7" aria-label="Periods"></div><button class="btn primary" id="renew">Pay for more</button><span class="small" id="renewNote" data-lease="${esc(key)}"></span></div>`}`;
+  const sayRenewal = (text, busy = true) => { renewing.set(key, { text, busy }); showRenewal(key); };
+  showRenewal(key);
   $("#renew")?.addEventListener("click", async () => {
-    const periods = BigInt(Math.max(1, Math.floor(Number($("#more").value) || 1))), button = $("#renew"), note = $("#renewNote");
+    const periods = BigInt(Math.max(1, Math.floor(Number($("#more").value) || 1))), note = $("#renewNote");
     if (!me) { note.textContent = "Make an account and buy coin first."; return; }
-    button.disabled = true; note.textContent = "Paying…";
+    if (renewing.get(key)?.busy) return;
+    sayRenewal("Paying…");
+    let sent;
     try {
       // Kept to the lease as first read: a payment of ours that landed changes its end, and is never sent again on top.
       await send(async () => {
@@ -994,10 +1046,15 @@ async function viewOrder(view, key, current) {
         if (now?.text !== lease.text) throw new Error("This lease changed since you opened this page: someone may have paid for more time. Reload to see it.");
         if (fresh.offers.get(host) !== termsNow) throw new Error("The host's terms changed. Reload to pay at them.");
         const w = renewLease({ m: fresh, lease: now, terms: termsNow, payer: me.address, periods });
-        return recordsBody({ signer: me.address, nonce, chainPath: marketPath, actions: w.actions, payments: w.payments, fee: await fee(cfg.market) });
+        const body = recordsBody({ signer: me.address, nonce, chainPath: marketPath, actions: w.actions, payments: w.payments, fee: await fee(cfg.market) });
+        sent = { key, was: now.text, text: w.actions[1].newValue, until: w.until, nonce, height: fresh.height, body };
+        return body;
       });
-      note.textContent = "Paid. It counts once it is in a block; reload then to see it.";
-    } catch (e) { note.textContent = e.message; button.disabled = false; }
+    } catch (e) {
+      // Refused, or never built. Without a status its answer was lost: it may have been taken, so it is followed.
+      if (!sent || e.status !== undefined) { sayRenewal(e.message, false); return; }
+    }
+    followRenewal(sent, me).then((text) => sayRenewal(text, false));
   });
 
   // Use it: the nodes serving this genesis, found through the entry's network.
@@ -1081,19 +1138,20 @@ async function viewWallet(view) {
       const privateKey = sdk.hexToBytes(j.privateKey);
       const address = sdk.accountFromPrivateKey(privateKey).address;
       if (!isAddress(address)) throw new Error("not a key");
-      store.set("key", sdk.bytesToHex(privateKey));
+      const kept = savedAccount() ?? me;
+      if (kept && kept.address !== address && !confirm(`Replace the account in this browser (${short(kept.address)})? Unless you downloaded its key file, its coin is gone.`)) { e.target.value = ""; return; }
       if (address !== me?.address) earning?.stop("Stopped: this browser uses another account now.");
-      me = { privateKey, address };
+      useKey(privateKey);
       await loadBalances(); route();
-    } catch (err) { $("#importNote").textContent = `That file is not a key: ${err.message}`; }
+    } catch (err) { $("#importNote").textContent = `This file was not used: ${err.message}`; }
   };
 }
 
 // ---- start ----
-$("#foot").innerHTML = `Market chain <span class="mono">${esc(cfg.market)}</span> read from <span class="mono">${esc(cfg.node)}</span>, every record checked against its CID. <a href="${DOCS}">Docs</a> · <a href="https://github.com/hearthnet/hearth">Source</a>`;
+$("#foot").innerHTML = `Market chain <span class="mono">${esc(cfg.market)}</span> read from <span class="mono">${esc(cfg.node)}</span>, its records checked against their CIDs; that they are the chain's latest is that node's word. <a href="${DOCS}">Docs</a> · <a href="https://github.com/hearthnet/hearth">Source</a>`;
 renderChip();
 if (me) loadBalances();
 buying = (() => { const b = store.get("buying", null); return b ? revive(b) : null; })();
-if (buying && buying.step !== "done" && !buying.error && me) runPurchase();
+if (buying && buying.step !== "done" && !buying.error) runPurchase();
 setInterval(() => { if (me && document.visibilityState === "visible") loadBalances().then(() => refreshYou?.()); }, 20000);
 route();

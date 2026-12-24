@@ -24,6 +24,7 @@ export function recordOf(checks, total, now = Date.now()) {
   if (!total) return { text: "No chains now: no record to check", bad: false };
   const told = checks.filter((c) => c.state === "kept" || failed(c.state)), kept = told.filter((c) => c.state === "kept");
   const chains = (n) => `${n} chain${n === 1 ? "" : "s"}`;
+  if (checks.length && checks.every((c) => c.state === "unread")) return { text: `${chains(total)}, but ${total === 1 ? "it" : "they"} could not be read now`, bad: false };
   if (!told.length) return { text: `${chains(total)}, too new or too few blocks to tell`, bad: false };
   const days = Math.floor((now - Math.min(...kept.map((c) => c.started ?? now))) / 86_400_000);
   return {

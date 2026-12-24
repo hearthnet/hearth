@@ -1,6 +1,8 @@
 // Reading the market from any node that hosts it. Every record is read by
 // CID from a block the node names (state.mjs), so a node can withhold or
-// serve an old tip, but cannot forge a record.
+// serve an old tip, and cannot alter a block; but no work is checked here, so
+// a node can make up blocks of its own. What costs a buyer coin on one node's
+// word is asked of others first (app/purchase.mjs, `confirmSale`).
 import { get, list, volumeLoader } from "./state.mjs";
 
 /**
@@ -35,7 +37,8 @@ export function reader(sdk, node, { fetchImpl = (...a) => fetch(...a), cache } =
     for (let after; ;) {
       const page = await api(`/api/chain/children?limit=200${after ? `&after=${encodeURIComponent(after)}` : ""}`, parentPath);
       if ((page.directories ?? []).includes(directory)) return true;
-      if (!page.next) return false;
+      // Pages go on in order; one that does not would never end.
+      if (!page.next || (after !== undefined && page.next <= after)) return false;
       after = page.next;
     }
   };
@@ -112,8 +115,8 @@ export function reader(sdk, node, { fetchImpl = (...a) => fetch(...a), cache } =
      * `chainPath`'s newest blocks back to `since` (ms), at most `max` of
      * them, each `{ hash, height, target, rewardRecipient, timestamp }`: from
      * the tip the node names, each block read by its CID and the next by the
-     * parent it links (a node can serve an old tip, but cannot forge a block
-     * or a link). It stops after the first block `stop(block)` is true of.
+     * parent it links (a node can serve an old tip, or blocks it made up, for
+     * no work is checked here). It stops after the first block `stop(block)` is true of.
      * `pages` (blocks / 25) is kept for older callers. The array's
      * `complete` is false when it stopped at `max` before reaching `since`
      * (or genesis, or a `stop` block): a capped read, which says nothing of

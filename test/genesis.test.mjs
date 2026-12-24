@@ -7,9 +7,10 @@ import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import * as sdk from "../vendor/lattice-sdk.js";
-import { formatOrderValue, overLimits, parseGenesis, parseOrderValue } from "../client/records.mjs";
+import { formatOrderValue, moduleCID, overLimits, parseGenesis, parseOrderValue } from "../client/records.mjs";
 import { launch, launchPins, launchPinsFile, unpin } from "../host/launch.mjs";
-import { base64 } from "../app/genesis.mjs";
+import { base64, chainSpec, genesisRefused, mintGenesis } from "../app/genesis.mjs";
+import { loadGenesis } from "../vendor/lattice-genesis.js";
 import { SIZES, mint, respec } from "./minted.mjs";
 
 const PATH = "Nexus/testnet/app", MARKET = "Nexus/testnet/hearth";
@@ -105,4 +106,28 @@ test("launch-pins is one file per market, written whole, and a damaged one reads
     assert.equal(pins.has("a"), false);
     assert.equal(warnings.length, 1, bad);
   }
+});
+
+test("a buyer is told of a genesis no node would run, before paying", async () => {
+  const file = (name) => readFileSync(new URL(name, import.meta.url));
+  const { buildChildGenesis } = await loadGenesis(file("../vendor/lattice-genesis.wasm"));
+  const me = sdk.accountFromPrivateKey(new Uint8Array(32).fill(1)).address;
+  const refused = (module, more = {}) => {
+    const modules = module ? { [moduleCID(sdk, base64(module))]: base64(module) } : {};
+    const spec = chainSpec({ maxBlockSize: 20000, targetBlockTime: 30000, maxStateGrowth: 10000, maxNumberOfTransactionsPerBlock: 100, premineCoin: 21000, moduleCIDs: Object.keys(modules), ...more });
+    return genesisRefused(sdk, { path: "Nexus/s1147", value: mintGenesis(buildChildGenesis, { spec, path: "Nexus/s1147", premineTo: me, modules, parentStateCID: GENESIS }).value });
+  };
+  // Each preset the page offers, with a premine.
+  assert.equal(refused(), undefined);
+  assert.equal(refused(file("../app/rules/own_keys.wasm")), undefined);
+  assert.equal(refused(file("../app/rules/write_once.wasm")), undefined);
+  assert.match(refused(Buffer.from("not wasm")), /not a WebAssembly module/);
+  assert.match(refused(Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0)), /not a Lattice policy/);
+  // allocates at 1024, accepts nothing: (memory 2) (alloc → 1024) (validate → 0)
+  const no = Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, 1, 12, 2, 96, 1, 127, 1, 127, 96, 2, 127, 127, 1, 127, 3, 3, 2, 0, 1, 5, 3, 1, 0, 2, 7, 57, 3, 6, ...Buffer.from("memory"), 2, 0, 13, ...Buffer.from("lattice_alloc"), 0, 0, 28, ...Buffer.from("lattice_validate_transaction"), 0, 1, 10, 12, 2, 5, 0, 65, 128, 8, 11, 4, 0, 65, 0, 11]);
+  assert.match(refused(no), /refuse the chain's own first transaction/);
+  assert.equal(refused(no, { premineCoin: 0 }), undefined, "no premine, no first transaction");
+  // lattice-node 7.0.1 runs this one at 1,147 bytes a block, and not at 1,146.
+  assert.equal(refused(undefined, { maxBlockSize: 1147 }), undefined);
+  assert.match(refused(undefined, { maxBlockSize: 1146 }), /at least 1147 bytes/);
 });

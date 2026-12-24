@@ -44,6 +44,12 @@ test("own keys: a transaction that writes nothing passes", () => {
   assert.ok(accepts(ownKeys, [], [ALICE]));
 });
 
+test("own keys: the chain's own first transaction, which pays the premine and nobody signs, passes", () => {
+  const { bytes } = encodeTransactionBody({ accountActions: [{ owner: ALICE, delta: 21000n }], actions: [], depositActions: [], receiptActions: [], withdrawalActions: [], signers: [], nonce: 0n, chainPath: PATH });
+  assert.ok(validate(context(bytes, { path: PATH, height: 0n }), ownKeys));
+  assert.ok(!accepts(ownKeys, [{ key: `events/1/${ALICE}`, newValue: "unsigned" }], []), "an unsigned write does not");
+});
+
 test("write once: anyone creates a key; nobody changes or deletes it", () => {
   assert.ok(accepts(writeOnce, [{ key: "guestbook/1", newValue: "hi" }], [ALICE]));
   assert.ok(accepts(writeOnce, [{ key: "guestbook/2", newValue: "hello" }, { key: "guestbook/3", newValue: "hey" }], [BOB]));

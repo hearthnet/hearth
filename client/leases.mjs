@@ -152,7 +152,8 @@ export const ENOUGH_BLOCKS = 30;
  * blocks, last, started, warming }`. `rate` is hashes a second up to now, not
  * to the newest block, so a chain nobody mines any more falls behind;
  * `blocks` is how many it counts, `last` the newest one's timestamp,
- * `started` the genesis's (undefined when the node no longer holds it).
+ * `started` its first block's when they were read back to it, else the
+ * genesis's (undefined when the node no longer holds it).
  *
  * A new chain's difficulty starts at next to nothing and climbs under 1% a
  * block, so its first few thousand blocks come as fast as they can be sent,
@@ -163,11 +164,13 @@ export const ENOUGH_BLOCKS = 30;
  */
 export async function deliveredHashrate(reader, path, { genesis, since = Date.now() - 86_400_000, now = Date.now(), max = 500 }) {
   const [read, started] = await Promise.all([reader.recentBlocks(path, { since, max }), reader.timestamp(genesis).catch(() => undefined)]);
-  const last = read.length ? Math.max(...read.map((b) => b.timestamp)) : undefined, young = started > since;
+  // A genesis says when it was made, and may lie; reading back to block 1 shows when the chain really began.
+  const oldest = read.at(-1), began = oldest?.height === 1n ? Math.max(oldest.timestamp, started ?? 0) : started;
+  const last = read.length ? Math.max(...read.map((b) => b.timestamp)) : undefined, young = began > since;
   // From `since` when the read reaches back that far; else from the oldest block, whose own work came before it.
   const whole = !young && read.complete === true, blocks = Math.max(0, whole ? read.length : read.length - 1);
   const warming = young && (blocks < ENOUGH_BLOCKS || 4 * (last - read.at(-1).timestamp) < blocks * Number((await reader.spec(path)).targetBlockTime));
-  return { rate: whole || blocks ? creditedHashrate(read, { from: whole ? since : undefined, to: now }).totalRate : undefined, blocks, last, started, warming };
+  return { rate: whole || blocks ? creditedHashrate(read, { from: whole ? since : undefined, to: now }).totalRate : undefined, blocks, last, started: began, warming };
 }
 
 /**

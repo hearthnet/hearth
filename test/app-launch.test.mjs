@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as sdk from "../vendor/lattice-sdk.js";
 import { context, validate } from "../policy/test/host.mjs";
-import { LANDING, launchAttempt, launchBody, launchCheck, offersFor, standing } from "../app/launch.mjs";
+import { LANDING, launchAttempt, launchBody, launchCheck, offersFor, renewalStanding, standing } from "../app/launch.mjs";
 import { formatLease, formatTerms, leaseKey, parseLease, parseTerms } from "../client/leases.mjs";
 import { mint } from "./minted.mjs";
 
@@ -76,4 +76,17 @@ test("a launch is told apart from the one that beat it, the one that ended, and 
   assert.equal(now([], AT + LANDING + 1n), "lost");
   assert.equal(now([lease({ until: 90n })]), "ended"); assert.equal(now([], 500n), "ended");
   assert.equal(now([lease({ genesis: mint(APP, { timestamp: 1_800_000_001_000 }).cid, until: 900n, buyer: OTHER })], 600n), "ended", "leased anew after");
+});
+
+test("a renewal is told apart from one refused, one waiting and one that never landed", () => {
+  const sent = { key: "lease/h/p", was: "old", text: "new", until: 200n, nonce: 7n, height: 100n };
+  const says = (text, nonce, { until = 200n, height = 105n } = {}) => renewalStanding({ height, leases: text ? [{ key: sent.key, text, until }] : [] }, sent, nonce);
+  assert.equal(says("old", 7n), "paying");
+  assert.equal(says("new", 8n), "paid");
+  assert.equal(says("new", 7n), "paid", "the market read is newer than the account's");
+  assert.equal(says("newer", 8n, { until: 300n }), "paid", "and renewed again on top");
+  assert.equal(says("newer", 7n, { until: 300n }), "refused", "someone else renewed first");
+  assert.equal(says("old", 8n), "refused", "another payment took its turn");
+  assert.equal(says(undefined, 7n), "refused");
+  assert.equal(says("old", 7n, { height: 100n + LANDING + 1n }), "lost");
 });

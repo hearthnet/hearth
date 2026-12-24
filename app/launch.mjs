@@ -71,3 +71,18 @@ export function standing(m, { key, genesis, until, height }) {
   if (lease?.live) return "taken";
   return m.height > height + LANDING ? "lost" : "paying";
 }
+
+/**
+ * What became of a renewal this page sent (`{ key, was, text, until, nonce,
+ * height }`: the lease before and after it), in the market `m`, `nonce` its
+ * buyer's next one there now: `paid`, `refused` (it can't land any more),
+ * `lost` (not in a block after LANDING of them) or `paying`.
+ */
+export function renewalStanding(m, sent, nonce) {
+  const lease = m.leases.find((l) => l.key === sent.key);
+  if (lease?.text === sent.text) return "paid";
+  // Renewed on top since, by anyone: its end is past ours only if ours counted, when our turn is used too.
+  if (nonce > sent.nonce) return lease && lease.text !== sent.was && lease.until >= sent.until ? "paid" : "refused";
+  if (lease?.text !== sent.was) return "refused";
+  return m.height > sent.height + LANDING ? "lost" : "paying";
+}

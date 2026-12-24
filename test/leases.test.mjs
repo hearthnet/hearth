@@ -238,3 +238,12 @@ test("a new chain is warming up while its blocks outrun its block time, for a da
   assert.equal(await says(201, 500, DAY / 2), "short", "near enough its pace to be measured");
   assert.equal(await says(20, 1000, DAY / 2), "warming"); assert.equal(await says(1, 1000, 5000), "warming", "a genesis alone");
 });
+
+test("a genesis that says it is older than its chain does not put its host in the wrong", async () => {
+  // Read back to block 1, a few hours ago, though its genesis says nine days.
+  const blocks = chain(201), numbered = blocks.map((b, i) => ({ ...b, height: BigInt(blocks.length - i) }));
+  const g = await got(numbered, { complete: true });
+  assert.equal(g.rate, 1000n, "over the time it ran, not the whole day");
+  assert.equal(g.started, numbered.at(-1).timestamp);
+  assert.equal(promiseState(g, 1000n), "kept");
+});

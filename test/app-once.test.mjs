@@ -2,6 +2,7 @@
 // sponsor and reads its chains once per five minutes, not on every visit.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { patientFetch } from "../app/patient.mjs";
 import { once } from "../app/once.mjs";
 
 const counter = (value = "ok") => { const f = async () => { f.calls++; return value; }; f.calls = 0; return f; };
@@ -46,4 +47,15 @@ test("a finished answer outlives the view that asked for it", async () => {
   view.abort();
   await keep("h", check);
   assert.equal(check.calls, 1);
+});
+
+test("a node that never answers fails a read once, and holds no other node's", async () => {
+  let asked = 0;
+  const fetchImpl = (input, { signal }) => new URL(input).hostname === "hung" ? (asked++, new Promise((_, no) => signal.addEventListener("abort", () => no(signal.reason)))) : Promise.resolve(new Response("ok"));
+  const read = patientFetch({ fetchImpl, timeout: 30 });
+  const awake = setInterval(() => {}, 1000);
+  await assert.rejects(read("https://hung/a"), (e) => e.name === "TimeoutError");
+  assert.equal(asked, 1);
+  assert.equal(await (await read("https://up/a")).text(), "ok");
+  clearInterval(awake);
 });
