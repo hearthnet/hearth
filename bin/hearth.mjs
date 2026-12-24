@@ -149,7 +149,7 @@ async function nodeRoot({ create = false, install = false } = {}) {
     if (a.public) {
       // Marked as Hearth's only when no port was set before; the mark first, so a crash never leaves an unmarked one.
       let set = false;
-      try { set = execFileSync(a.lattice, ["config", "get", "publicRead", "--root", root], { encoding: "utf8" }).trim() !== ""; } catch {}
+      try { set = execFileSync(a.lattice, ["config", "get", "publicRead", "--root", root], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== ""; } catch {}
       if (!set) { mkdirSync(dirname(mark), { recursive: true }); writeFileSync(mark, "opened by hearth sell for its tunnel\n"); }
       execFileSync(a.lattice, ["config", "set", ...(set ? [] : [`publicRead=${await freePort(PUBLIC_READ_PORT)}`]), "publicSubmit=true", "--root", root], { stdio: "ignore" });
     } else {
@@ -192,7 +192,7 @@ const defaultPublic = () => !a["key-only"] && !a["sponsor-url"];
 
 /** The node's public read port at `root` (`lattice config get publicRead`), or a failure saying how to set it. */
 function publicReadPort(root) {
-  const get = (key) => { try { return JSON.parse(execFileSync(a.lattice, ["config", "get", key, "--root", root], { encoding: "utf8" })); } catch { return undefined; } };
+  const get = (key) => { try { return JSON.parse(execFileSync(a.lattice, ["config", "get", key, "--root", root], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })); } catch { return undefined; } };
   const port = get("publicRead");
   if (!Number.isInteger(port) || port <= 0 || get("publicSubmit") !== true) {
     fail(`--public serves the node's public read port, and the node at ${root} has none taking writes: run\n  ${a.lattice} config set publicRead=${PUBLIC_READ_PORT} publicSubmit=true --root ${root}\nthen restart the node (or sell with --key-only)`);
