@@ -55,9 +55,10 @@ import * as sdk from "../vendor/lattice-sdk.js";
 import { keyFileJSON } from "../client/tx.mjs";
 import { leaseMarket, leaseMismatch, parseTerms } from "../client/leases.mjs";
 import { reader } from "../client/market.mjs";
+import { isPath } from "../client/records.mjs";
 import { OWN_LIMIT, coinLines, exchangeOf, receiptsOf, sellCoin } from "../host/coin.mjs";
 import { DEFAULT_MARKET, DEFAULT_TERMS, PROMISE_PERCENT, WHY_SELL, offerTerms, DEFAULT_STORAGE_RATE, authedFetch, burn, burnChain, chainSync, checkRoot, checkSellFlags, ensureKey, findRoot,
-  installedSeller, nodeSecret, nodeVersion, markClosing, markReopen, onPath, sponsorBooks, operatorRPC, parseAmount, rpcPort,
+  installedSeller, nodeSecret, nodeVersion, markClosing, markReopen, offerSent, onPath, sponsorBooks, operatorRPC, parseAmount, rpcPort,
   sellerFiles, serviceUnits, sweep, waitSynced } from "../host/hearth.mjs";
 import { sponsorAnswers, sponsorBinary, sponsorStorage, unpin } from "../host/sponsor.mjs";
 import { initManagedNode, installTools, keepManagedNode, managedRoot, nodeAnswers, runManagedNode, TUNNEL } from "../host/runtime.mjs";
@@ -286,7 +287,9 @@ if (verb === "sweep") {
       + "Its offer stays on sale meanwhile (hearth stop would close it). The seller funds its first writes from the sponsor's key by itself.");
     const port = a["sponsor-port"] ?? "8650";
     if (await sponsorAnswers(port)) fail(`a sponsor answers on port ${port}: stop it before sweeping its key (it signs with the same key), or give --sponsor-port`);
-    const chain = burnChain(a.chain ?? a.market, a.market);
+    // Any chain this node hosts: the miner is paid on each, those leased too.
+    const chain = a.chain ?? a.market;
+    if (!isPath(chain) || !chain.startsWith("Nexus/") && chain !== "Nexus") fail(`--chain is a chain's path from Nexus, not ${chain}`);
     await nodeVersion(node, fetchImpl);
     await waitSynced(node, chain, { fetchImpl, label: chain === a.market ? "market" : chain });
     const float = BigInt(parseAmount(a.float, "--float"));
@@ -317,7 +320,7 @@ if (verb === "status") {
     const n = reader(sdk, node, { fetchImpl });
     const wrong = leaseMismatch(await n.spec(a.market), a.market);
     if (wrong) fail(wrong);
-    const m = await leaseMarket(sdk, n, a.market);
+    const m = await leaseMarket(sdk, n, a.market, { host: self });
     const [seller, sponsor] = await Promise.all([n.account(a.market, self), n.account(a.market, sponsorAddress)]);
     console.log(report({ market: a.market, height: m.height, seller: { address: self, balance: seller.balance }, sponsor: { address: sponsorAddress, balance: sponsor.balance },
       paid: paidChains(m, self), sells: parseTerms(m.offers.get(self))?.sells, storage: root ? await sponsorStorage(a["sponsor-port"] ?? "8650") : REMOTE_STORAGE }).join("\n"));
@@ -404,7 +407,7 @@ if (verb === "stop") {
     // close lands, this one mines what the node hosts too, paying its sponsor.
     const sponsorKey = join(dirname(key), "sponsor.json");
     const mining = !pid && existsSync(sponsorKey) && miner({ rpc: node, fetchImpl, to: JSON.parse(readFileSync(sponsorKey, "utf8")).address, log: () => {} });
-    const done = await stop({ sdk, node, fetchImpl, rpc: operatorRPC(node, fetchImpl), privateKey, market: a.market, fee: a.fee, now: a.now, sellerRuns: !!pid })
+    const done = await stop({ sdk, node, fetchImpl, rpc: operatorRPC(node, fetchImpl), privateKey, market: a.market, fee: a.fee, now: a.now, sellerRuns: !!pid, pending: offerSent(files.offer).read })
       .finally(() => mining && mining.stop());
     const when = (h) => new Date(Date.now() + Number(h - done.height) * done.blockTime).toISOString().slice(0, 16).replace("T", " ");
     if (done.closed) {

@@ -49,10 +49,13 @@ export async function launchBody(sdk, { m, chosen, payer, nonce, path, value, pe
  */
 export async function launchAttempt(sdk, { reader, market, chosen, payer, path, value, periods, fee, name, read = leaseMarket }) {
   const { nonce } = await reader.account(market, payer);
-  const m = await read(sdk, reader, market);
+  const m = await read(sdk, reader, market, { max: MOST_READ, keys: chosen.map(({ host }) => leaseKey(host, path)) });
   launchCheck({ m, chosen, payer, path, name });
   return { ...await launchBody(sdk, { m, chosen, payer, nonce, path, value, periods, chainPath: market.split("/"), fee: await fee() }), height: m.height };
 }
+
+/** The most offers, and leases, a page reads of a market: anyone can add more. */
+export const MOST_READ = 5000;
 
 /** Market blocks a payment may take to land before this page says it has not. */
 export const LANDING = 20n;

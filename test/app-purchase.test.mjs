@@ -68,7 +68,12 @@ test("a page closed while paying finds the payment it had sent", async () => {
   Object.assign(never.p, { step: "pay", pay: { nonce: "0", fee: "1" } });
   never.time = 1_000_000;
   await never.run();
-  assert.deepEqual([never.p.step, never.sent], ["done", ["pay", "take"]]);
+  assert.deepEqual([never.p.step, never.sent, never.confirms], ["done", ["pay", "take"], 0], "the payment it saved, not a new one");
+  // Closed just after the coin was taken.
+  const taken = world({ step: "take" });
+  taken.receipt = ME; taken.open = 0n;
+  await taken.run();
+  assert.deepEqual([taken.p.step, taken.sent], ["done", []]);
 });
 
 test("a payment or withdrawal dropped by its node is sent again", async () => {

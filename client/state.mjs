@@ -96,6 +96,8 @@ async function* entries(load, node, volume, path) {
   const children = [...node.children].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   // Siblings are independent, so fetch them together and yield in order.
   const loaded = children.map((child) => load(child.value.rawCID, volume));
+  // One that fails while an earlier one is awaited is thrown in its turn, not left unhandled.
+  for (const pending of loaded) pending.catch(() => {});
   for (const pending of loaded) {
     const child = await pending;
     yield* entries(load, child.node, child.volume, path + child.node.prefix);

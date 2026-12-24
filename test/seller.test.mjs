@@ -268,3 +268,29 @@ test("sweep leaves the float, the sponsor's holds and fund deposits, and refuses
   assert.equal(sent.length, 1);
   assert.equal(await sweep({ sdk, node: "http://127.0.0.1:1", fetchImpl: node(4n, 146n), privateKey: key, to: HOST, chain: "M", float: 100n, ...books }), undefined, "nothing above the reserve and fee");
 });
+
+test("a chain with next to no difficulty does not take the machine from the others", async () => {
+  // Alone at first, then beside one every hash makes a block of; the node takes 3 ms to answer, and heeds minimumWork.
+  const rate = async (eve) => {
+    let n = 0, height = 1, blocks = 0, least = 0n;
+    const node = await listen((req, res, body) => setTimeout(() => {
+      const url = new URL(req.url, "http://x");
+      if (url.pathname === "/config") return json(res, { status: { chains: ["ann", ...(eve ? ["eve"] : [])].map((c) => ({ path: `Nexus/${c}`, actual: "hosted" })) } });
+      if (url.pathname === "/mining/templates") {
+        least = BigInt(JSON.parse(body).minimumWork?.find((w) => w.chainPath.join("/") === "Nexus/eve")?.work ?? 1);
+        const anns = MAX / (1n << 40n), prefix = createHash("sha256").update(`w${n++}`).digest("hex"), easiest = eve ? MAX / least : anns;
+        return json(res, { workID: prefix, prefixHex: prefix, searchTarget: `0x${easiest.toString(16)}`,
+          chains: [["ann", anns, 9], ...(eve ? [["eve", MAX, height]] : [])].map(([c, target, h]) => ({ chainPath: ["Nexus", c], target: `0x${target.toString(16)}`, height: String(h) })) });
+      }
+      height++; blocks++; json(res, { disposition: "childOnly" });
+    }, 3));
+    let hashes = 0; const began = Date.now(), fetchImpl = (...x) => fetch(...x);
+    const m = miner({ rpc: node.url, fetchImpl, to: PAYS, log: () => {}, batch: 1n << 18n, idle: 20 });
+    await new Promise((ok) => setTimeout(ok, 3000)); hashes = m.hashes(); const took = Date.now() - began;
+    m.stop(); await m.done; node.close();
+    return { rate: Number(hashes) / took, blocks };
+  };
+  const alone = await rate(false), beside = await rate(true);
+  assert.ok(beside.blocks > 2, "it still gets its blocks");
+  assert.ok(beside.rate > alone.rate * 0.6, `${Math.round(beside.rate)} against ${Math.round(alone.rate)} hashes a ms`);
+});

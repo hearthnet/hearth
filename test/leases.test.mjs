@@ -6,11 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as sdk from "../vendor/lattice-sdk.js";
-import { LEASE_POLICY, deliveredHashrate, promiseState, formatLease, formatTerms, genesisKey, leaseKey, parseLease, parseTerms, renewLease, startLease } from "../client/leases.mjs";
-import { moduleCID } from "../client/records.mjs";
+import { LEASE_POLICY, deliveredHashrate, leaseMarket, offerKey, promiseState, formatLease, formatTerms, genesisKey, leaseKey, parseLease, parseTerms, renewLease, startLease } from "../client/leases.mjs";
+import { formatOrderValue, moduleCID, parseOrderValue } from "../client/records.mjs";
 import { launchPins } from "../host/launch.mjs";
 import { genesisFiles, hostState, leasePass, SETTLED } from "../host/leases.mjs";
 import { stop } from "../host/stop.mjs";
+import { offerSent } from "../host/hearth.mjs";
+import { list as listState, volumeLoader } from "../client/state.mjs";
 import { MODULE_CID, mint } from "./minted.mjs";
 
 const who = (n) => sdk.accountFromPrivateKey(new Uint8Array(32).fill(n)).address;
@@ -62,11 +64,12 @@ function hostNode() {
   const n = { hosted: [], runs: new Map(), drops: 0, pins: new Set(["bafythesponsors"]), launches: [], logs: [], dir: mkdtempSync(join(tmpdir(), "lease-host-")) };
   n.again = (height) => { n.state = hostState({ height, hosted: n.hosted, files: genesisFiles(join(n.dir, "genesis")), pinned: launchPins(join(n.dir, "pins.json")) }); };
   n.again(0n);
-  n.pass = (m) => leasePass({ sdk, m, self: HOST, state: n.state, running: async (p) => n.runs.get(p), log: (...a) => n.logs.push(a.join(" ")),
+  n.pass = (m) => leasePass({ sdk, m, self: HOST, state: n.state, others: () => n.sold ?? [], running: async (p) => n.runs.get(p), log: (...a) => n.logs.push(a.join(" ")),
     list: async (paths) => { for (const p of n.hosted) if (!paths.includes(p)) { n.runs.delete(p); n.drops++; } n.hosted = paths; },
     rpc: async (route, body, method = body === undefined ? "GET" : "POST") => {
       if (route === "/child-blocks") {
         const p = body.chainPath.join("/"), cid = sdk.cidV1DagCbor(Buffer.from(body.block, "base64"));
+        if (n.refuses === p) throw new Error("400: no");
         assert.ok(n.hosted.includes(p)); n.launches.push(cid); if (!n.runs.has(p)) n.runs.set(p, cid); return { body: { status: "tree" } };
       }
       if (method === "DELETE") n.pins.delete(route.slice(6)); else if (method === "POST") n.pins.add(body.cid);
@@ -246,4 +249,130 @@ test("a genesis that says it is older than its chain does not put its host in th
   assert.equal(g.rate, 1000n, "over the time it ran, not the whole day");
   assert.equal(g.started, numbered.at(-1).timestamp);
   assert.equal(promiseState(g, 1000n), "kept");
+});
+
+/** Eve's genesis at `path`, its spec holding a map nested `depth` deep (encoded by hand: the SDK's encoder recurses). */
+function nested(path, depth) {
+  const v = parseOrderValue(mint(path).value), volume = sdk.decodeVolumeArchive(v.genesis, Buffer.from(v.volumes[v.genesis], "base64"));
+  const block = sdk.decodeDagCbor(volume.entries.find((e) => e.cid === v.genesis).bytes);
+  const spec = Buffer.from(sdk.encodeDagCbor({ a: 0n, maxNumberOfTransactionsPerBlock: 1000n, maxStateGrowth: 1000n, maxBlockSize: 1000n, premine: 0n, targetBlockTime: 1000n, initialReward: 1n, halvingInterval: 1n, halfLife: 1n }));
+  const at = spec.indexOf(Buffer.from([0x61, 0x61, 0x00])), bytes = Buffer.concat([spec.subarray(0, at + 2), Buffer.from("a16161".repeat(depth), "hex"), Buffer.of(0), spec.subarray(at + 3)]), specCID = sdk.cidV1DagCbor(bytes);
+  const own = sdk.encodeDagCbor({ ...block, spec: { rawCID: specCID } }), cid = sdk.cidV1DagCbor(own), archive = (rootCID, entries) => Buffer.from(sdk.encodeVolumeArchive({ rootCID, entries })).toString("base64");
+  const { [v.genesis]: _, [block.spec.rawCID]: __, ...rest } = v.volumes;
+  return { cid, value: formatOrderValue({ genesis: cid, volumes: { ...rest, [cid]: archive(cid, [...volume.entries.filter((e) => e.cid !== v.genesis), { cid, bytes: own }]), [specCID]: archive(specCID, [{ cid: specCID, bytes }]) }, modules: {}, proofs: v.proofs }) };
+}
+
+test("a genesis nested as deep as it likes costs its own lease only", async () => {
+  const EVES = "Nexus/testnet/0eve";
+  for (let depth = 500; depth <= 9000; depth += 250) {
+    const n = hostNode(), g = nested(EVES, depth);
+    await n.pass(market(10n, [lease2(g, EVES, 500n, 10n), ANNS(10n)], [{ ...g, path: EVES }, G1]));
+    assert.equal(n.runs.get(PATH), G1.cid); assert.deepEqual(n.hosted, [PATH]);
+  }
+});
+
+test("a host runs only its own leases, and one launch the node refuses does not stop the next", async () => {
+  const n = hostNode(), A = "Nexus/testnet/a", B = "Nexus/testnet/b", a = mint(A), b = mint(B);
+  const theirs = { ...lease(G1, 500n, ANN, 10n), host: BOB, key: leaseKey(BOB, PATH) };
+  n.refuses = A;
+  await n.pass(market(10n, [theirs, lease2(a, A, 500n, 10n), lease2(b, B, 500n, 10n)], [G1, { ...a, path: A }, { ...b, path: B }]));
+  assert.deepEqual(n.hosted, [A, B]); assert.equal(n.runs.get(B), b.cid);
+  n.refuses = undefined;
+  await n.pass(market(11n, [theirs, lease2(a, A, 500n, 11n), lease2(b, B, 500n, 11n)])); assert.equal(n.runs.get(A), a.cid);
+});
+
+test("a chain the node loses while the seller runs is launched again", async () => {
+  const n = hostNode();
+  for (const h of [10n, 40n]) await n.pass(market(h, [ANNS(h)], [G1]));
+  n.runs.clear(); await n.pass(market(41n, [ANNS(41n)])); assert.equal(n.runs.get(PATH), G1.cid);
+});
+
+test("a rival chain seen for a moment costs the leased one nothing; one that stays is dropped", async () => {
+  const n = hostNode();
+  for (const h of [10n, 200n]) await n.pass(market(h, [ANNS(h)], [G1]));
+  n.runs.set(PATH, G2.cid); await n.pass(market(201n, [ANNS(201n)])); await n.pass(market(210n, [ANNS(210n)]));
+  n.runs.set(PATH, G1.cid); await n.pass(market(211n, [ANNS(211n)])); assert.equal(n.drops, 0);
+  n.runs.set(PATH, G2.cid); for (const h of [212n, 225n]) await n.pass(market(h, [ANNS(h)])); assert.equal(n.drops, 0, "counted from when it leads again");
+  await n.pass(market(212n + SETTLED, [ANNS(212n + SETTLED)])); assert.equal(n.drops, 1);
+});
+
+test("an ended lease still on the market can be renewed: its chain runs again from the host's copy", async () => {
+  const n = hostNode();
+  await n.pass(market(10n, [lease(G1, 12n, ANN, 10n)], [G1]));
+  await n.pass(market(60n, [lease(G1, 12n, ANN, 60n)])); assert.deepEqual(n.hosted, []);
+  await n.pass(market(61n, [ANNS(61n)])); assert.equal(n.runs.get(PATH), G1.cid);
+});
+
+test("an ended lease leaves the pins its node's sponsor sold", async () => {
+  const n = hostNode(); n.sold = [MODULE_CID];
+  await n.pass(market(10n, [lease(G1, 12n, ANN, 10n)], [G1])); await n.pass(market(60n));
+  assert.ok(!n.pins.has(G1.cid) && n.pins.has(MODULE_CID));
+});
+
+test("what a buyer wrote reaches the seller's log without control characters", async () => {
+  const n = hostNode(); await n.pass(market(10n, [ANNS(10n)], [{ value: '{"\\u001b[2Jx":1,"\\u001b[2Jx":2}' }]));
+  assert.match(n.logs.at(-1), /cannot host .*duplicate key/); assert.doesNotMatch(n.logs.at(-1), /[\u0000-\u001f]/);
+});
+
+test("nodes that fail together while a market is listed fail that read, not the process", async () => {
+  const nodes = { root: { count: 3, children: ["a", "b", "c"].map((key) => ({ key, value: { rawCID: key } })) }, a: { prefix: "a", value: "1", children: [] } };
+  const volumes = { get: async (cid) => { await new Promise((ok) => setTimeout(ok, cid === "a" ? 20 : 1)); if (!nodes[cid]) throw new Error("fetch failed"); return { bytes: (c) => (c === cid ? nodes[cid] : undefined) }; } };
+  let lost; const watch = (e) => { lost = e; };
+  process.on("unhandledRejection", watch);
+  await assert.rejects(async () => { for await (const _ of listState(volumeLoader(volumes, (x) => x), "root", "")); }, /fetch failed/);
+  await new Promise((ok) => setTimeout(ok, 30));
+  process.off("unhandledRejection", watch); assert.equal(lost, undefined);
+});
+
+/** A reader over a general state holding `records`, counting what is read of it. */
+function stateReader(records, height = 10n) {
+  const content = new Map(), put = (node) => { const bytes = sdk.encodeDagCbor(node), cid = sdk.cidV1DagCbor(bytes); content.set(cid, bytes); return { rawCID: cid }; };
+  const node = (entries, prefix) => {
+    const groups = new Map();
+    for (const [k, v] of entries) if (k !== "") groups.set(k[0], [...(groups.get(k[0]) ?? []), [k, v]]);
+    const children = [...groups].sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, some]) => {
+      let common = some[0][0]; for (const [k] of some) while (!k.startsWith(common)) common = common.slice(0, -1);
+      return { key, value: put(node(some.map(([k, v]) => [k.slice(common.length), v]), common)) };
+    }), own = entries.find(([k]) => k === "");
+    return { ...(prefix === undefined ? { count: entries.length } : { prefix }), ...(own ? { value: own[1] } : {}), children };
+  };
+  const root = put(node([...records])).rawCID, r = { reads: 0 };
+  r.volumes = { get: async (cid) => { r.reads++; const bytes = content.get(cid); return { has: (c) => c === cid, bytes: (c) => (c === cid ? bytes : undefined), rootBytes: () => bytes }; } };
+  r.tip = async () => ({ height, hash: "bafytip", state: { generalStateCID: root } });
+  return r;
+}
+
+test("a host reads its own offer and leases, however many strangers fill the market; a page reads so many, and what it asks for", async () => {
+  const mine = leaseKey(HOST, PATH), text = formatLease({ genesis: G1.cid, until: 500n, buyer: ANN, hashrate: 5000n, ...NEEDS });
+  const records = new Map([[offerKey(HOST), TERMS], [offerKey(BOB), TERMS], [mine, text], ...Array.from({ length: 2000 }, (_, i) => [leaseKey(BOB, `Nexus/x${i}`), text])]);
+  const host = stateReader(records), m = await leaseMarket(sdk, host, "Nexus/m", { host: HOST });
+  assert.deepEqual([[...m.offers.keys()], m.leases.map((l) => l.key), m.complete], [[HOST], [mine], true]);
+  assert.ok(host.reads < 40, `${host.reads} reads`);
+  const all = await leaseMarket(sdk, stateReader(records), "Nexus/m"); assert.deepEqual([all.offers.size, all.leases.length, all.complete], [2, 2001, true]);
+  const last = [...records.keys()].filter((k) => k.startsWith("lease/")).sort().at(-1), page = await leaseMarket(sdk, stateReader(records), "Nexus/m", { max: 100, keys: [last, mine, "lease/none/x"] });
+  assert.equal(page.complete, false); assert.ok(page.leases.length <= 102);
+  for (const key of [last, mine]) assert.equal(page.leases.filter((l) => l.key === key).length, 1, key);
+});
+
+test("`hearth stop` waits for an offer sent just before it, and closes it", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "offer-")), "offer.json"), sent = offerSent(file);
+  assert.equal(sent.read(), undefined); sent.mark(3n); assert.equal(sent.read().nonce, 3n);
+  const empty = stateReader(new Map()), open = stateReader(new Map([[offerKey(HOST), TERMS]]));
+  const content = async (cid) => { for (const s of [empty, open]) { const b = (await s.volumes.get(cid)).rootBytes(); if (b) return b; } return blocks.get(cid); };
+  const blocks = new Map(), put = (node) => { const bytes = sdk.encodeDagCbor(node), cid = sdk.cidV1DagCbor(bytes); blocks.set(cid, bytes); return { rawCID: cid }; };
+  const none = put({ count: 0, children: [] }), spec = put(JSON.parse(readFileSync(new URL("../chain/spec-v4.json", import.meta.url))));
+  const block = async (s, h) => put({ version: 1, transactions: none, target: "0x1", nextTarget: "0x1", spec, parentState: none, prevState: none, children: none, height: h, timestamp: h, nonce: 0,
+    postState: put({ accountState: none, depositState: none, generalState: { rawCID: (await s.tip()).state.generalStateCID }, receiptState: none }) }).rawCID;
+  const before = await block(empty, 5), offered = await block(open, 6), closed = await block(empty, 7);
+  let reads = 0, closes = 0;
+  const fetchImpl = async (input) => {
+    const url = new URL(input);
+    if (url.pathname === "/transactions") { closes++; return Response.json({ transactionCID: "bafytx" }); }
+    if (url.pathname.startsWith("/volumes/")) { const cid = url.pathname.slice(9); return new Response(sdk.encodeVolumeArchive({ rootCID: cid, entries: [{ cid, bytes: await content(cid) }] }), { headers: { "content-type": sdk.VOLUME_ARCHIVE_MEDIA_TYPE } }); }
+    if (url.pathname === "/api/block/latest") return Response.json({ hash: closes ? closed : ++reads > 4 ? offered : before });
+    return Response.json({ "/api/chain/spec": { targetBlockTime: "1000" }, "/api/chain/info": { minRelayFee: 1 }, [`/api/state/account/${HOST}`]: { balance: "50", nonce: "3" } }[url.pathname]);
+  };
+  const run = (pending) => stop({ sdk, node: "http://127.0.0.1:1", fetchImpl, rpc: async () => { throw Object.assign(new Error(), { status: 404 }); }, privateKey: new Uint8Array(32).fill(1), market: "Nexus/testnet/hosts", every: 1, pending, log: () => {} });
+  const done = await run(sent.read); assert.ok(done.closed && done.landed); assert.equal(closes, 1);
+  sent.clear(); assert.equal(sent.read(), undefined);
 });

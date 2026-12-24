@@ -7,6 +7,7 @@ import { leaseMarket, leaseMismatch, offerKey } from "../client/leases.mjs";
 import { reader } from "../client/market.mjs";
 import { recordsBody, submit } from "../client/tx.mjs";
 import { sellerChains } from "./hearth.mjs";
+import { SETTLED } from "./leases.mjs";
 import { paidChains } from "./status.mjs";
 
 /**
@@ -15,16 +16,24 @@ import { paidChains } from "./status.mjs";
  * `now`), rewrites the seller's fragment. `rpc(path, body, method,
  * headers)` is the node's operator API. Returns what it did, for the caller
  * to say: `paid` maps each chain with paid time left to the market block it
- * ends at.
+ * ends at. `pending()` is the seller's last offer while it may still land
+ * (hearth.mjs, `offerSent`).
  */
-export async function stop({ sdk, node, fetchImpl, rpc, privateKey, market, fee, now = false, sellerRuns = false, log = console.log, every = 5000, patience = 10 }) {
+export async function stop({ sdk, node, fetchImpl, rpc, privateKey, market, fee, now = false, sellerRuns = false, pending, log = console.log, every = 5000, patience = 10 }) {
   const self = sdk.accountFromPrivateKey(privateKey).address;
   const r = reader(sdk, node, { fetchImpl });
   const blockTime = Number((await r.api("/api/chain/spec", market)).targetBlockTime);
   // Its leases decide what stays hosted: never on a market this version cannot read.
   const wrong = leaseMismatch(await r.spec(market), market);
   if (wrong) throw new Error(wrong);
-  let m = await leaseMarket(sdk, r, market);
+  const read = () => leaseMarket(sdk, r, market, { host: self });
+  let m = await read();
+  // An offer the seller sent just before may be in no block yet: it would land, and stay, after this.
+  for (const deadline = Date.now() + patience * blockTime; pending?.() && !m.offers.has(self) && Date.now() < deadline;) {
+    if ((await r.account(market, self)).nonce > pending().nonce) { m = await read(); break; }
+    await new Promise((ok) => setTimeout(ok, every));
+    m = await read();
+  }
   const closed = m.offers.has(self);
   let tx, landed = !closed, extra = 0n, said;
   // The seller's own last write, or a buyer's lease, may be waiting for the
@@ -44,7 +53,7 @@ export async function stop({ sdk, node, fetchImpl, rpc, privateKey, market, fee,
     }
     if (Date.now() >= deadline) break;
     await new Promise((ok) => setTimeout(ok, every));
-    m = await leaseMarket(sdk, r, market);
+    m = await read();
     landed = !m.offers.has(self);
   }
   const paid = paidChains(m, self);
@@ -52,7 +61,9 @@ export async function stop({ sdk, node, fetchImpl, rpc, privateKey, market, fee,
   // The fragment keeps only the market and the chains with paid time (with
   // the chains above them); with none, or `--now`, it goes. A running
   // seller keeps it itself.
-  const keep = now || !paid.size ? [] : sellerChains({ market, owed: [...paid.keys()] });
+  // A lease just ended keeps its chain as long as a seller would (leases.mjs, SETTLED).
+  const owed = m.leases.filter((l) => l.host === self && l.until + SETTLED > m.height).map((l) => l.path);
+  const keep = now || !owed.length ? [] : sellerChains({ market, owed });
   let fragment, condition;
   if (now || !sellerRuns) {
     try {

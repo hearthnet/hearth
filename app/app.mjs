@@ -18,7 +18,7 @@ import { moduleCID, isAddress, burnAddress, pathFromNexus } from "../client/reco
 import { volumeLoader } from "../client/state.mjs";
 import { snippet } from "./snippet.mjs";
 import { uniqueNodes, nodesNow, chooseAnchor, disagreeMessage, blocksTime, CHECKPOINT_AFTER, WALK } from "./anchor.mjs";
-import { launchAttempt, launchCheck, offersFor, renewalStanding, standing } from "./launch.mjs";
+import { MOST_READ, launchAttempt, launchCheck, offersFor, renewalStanding, standing } from "./launch.mjs";
 import { DISMISSED, confirmSale, runPurchase as purchase } from "./purchase.mjs";
 import { STATES, recordOf } from "./record.mjs";
 import { patientFetch } from "./patient.mjs";
@@ -169,6 +169,8 @@ function renderChip() {
 
 // ---- the market ----
 let market = null, loading = null, policyRuns = false;
+/** The market now, up to MOST_READ of it, with what this page follows (`more` lease keys) whatever its size. */
+const readMarket = (more = []) => leaseMarket(sdk, r, cfg.market, { max: MOST_READ, keys: [...store.get("leases", []).map((x) => x.key), ...(location.hash.startsWith("#/order/") ? [decodeURIComponent(location.hash.slice(8))] : []), ...more] });
 async function loadMarket(force = false) {
   if (!force && market && Date.now() - market.at < 15_000) return market;
   loading ??= (async () => {
@@ -180,7 +182,7 @@ async function loadMarket(force = false) {
       if (wrong) throw new Error(wrong);
       policyRuns = true;   // kept only once read and right: a failed read is tried again
     }
-    const m = await leaseMarket(sdk, r, cfg.market);
+    const m = await readMarket();
     m.at = Date.now();
     // Each host's terms now: what a lease started now asserts and pays at.
     m.terms = new Map([...m.offers].map(([host, text]) => [host, parseTerms(text)]).filter(([, t]) => t));
@@ -893,7 +895,7 @@ async function viewHosts(view, _, current) {
       ${leases.length ? `<div class="table-scroll"><table><thead><tr><th>Chain it runs</th><th>Promised</th><th>Got lately</th><th>Last block</th><th>Started</th></tr></thead><tbody>${leases.slice(0, MOST_ROWS).map(row).join("")}</tbody></table></div>${leases.length > MOST_ROWS ? `<p class="small muted">and ${fmt(leases.length - MOST_ROWS)} more</p>` : ""}` : ""}
       <p class="small muted">${t ? `<span title="${TERMS_HINT}">Takes up to ${fmt(t.throughput)} bytes/s of blocks and ${fmt(t.storage)} bytes of new state a block</span>, under ${t.under.map(esc).join(", ")}. ` : ""}Burned for it: <span data-burns>…</span></p>
     </div>`;
-  }).join("")}${every.length > hosts.length ? `<p class="small muted">and ${fmt(every.length - hosts.length)} more hosts</p>` : ""}</section>
+  }).join("")}${every.length > hosts.length ? `<p class="small muted">and ${fmt(every.length - hosts.length)} more hosts</p>` : ""}${m.complete ? "" : `<p class="small muted">This market holds more than this page reads, so some hosts and chains are missing here.</p>`}</section>
   <section class="card soft small">
     <details><summary><b>How to read a host's record, and what it can't show</b></summary><div class="stack" style="margin-top:12px">
     <p>A host promises each chain a hash rate when it is paid, and the promise is written on the market. What the chain got is read from its own blocks: up to a day of them, at most ${MAX_BLOCKS}, each checked against its CID. The node that serves them, often the host's own, could still make them up, and a chain's age is what its first block says: a good record is a sign, not proof. It counts every miner's blocks, because what protects your chain is its hash rate, not whose it is.</p>
@@ -967,7 +969,7 @@ async function followRenewal(sent, { address, privateKey }) {
     await sleep(8000);
     try {
       // The nonce first: a payment landing between the reads then shows in the market, not as refused.
-      const { nonce } = await r.account(cfg.market, address), m = await leaseMarket(sdk, r, cfg.market);
+      const { nonce } = await r.account(cfg.market, address), m = await readMarket([sent.key]);
       const state = renewalStanding(m, sent, nonce);
       if (state === "paid") return `Paid: this lease now ends at market block ${fmt(sent.until)}, or later. Reload to see it.`;
       if (state === "refused") return "Your payment was not taken: the lease or the host's terms changed first, or another payment took its place. Nothing was paid. Reload to try again.";
@@ -1042,7 +1044,7 @@ async function viewOrder(view, key, current) {
       // Kept to the lease as first read: a payment of ours that landed changes its end, and is never sent again on top.
       await send(async () => {
         const { nonce } = await r.account(cfg.market, me.address);
-        const fresh = await leaseMarket(sdk, r, cfg.market), now = fresh.leases.find((l) => l.key === key);
+        const fresh = await readMarket([key]), now = fresh.leases.find((l) => l.key === key);
         if (now?.text !== lease.text) throw new Error("This lease changed since you opened this page: someone may have paid for more time. Reload to see it.");
         if (fresh.offers.get(host) !== termsNow) throw new Error("The host's terms changed. Reload to pay at them.");
         const w = renewLease({ m: fresh, lease: now, terms: termsNow, payer: me.address, periods });

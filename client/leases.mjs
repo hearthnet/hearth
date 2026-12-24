@@ -64,19 +64,37 @@ export function parseLease(text) {
  * storage, live }` (`live`: owed in the next block), `genesis(host, path)`
  * reads what a buyer left for its host, and `left(host)` lists the paths of
  * all of it.
+ *
+ * Anyone can fill a market with leases of their own, so nobody reads it all
+ * unbounded: with `host`, only that host's offer and leases; else at most
+ * `max` of each kind, and the leases at `keys` whatever else there is.
+ * `complete` is false when some were left out.
  */
-export async function leaseMarket(sdk, reader, market) {
+export async function leaseMarket(sdk, reader, market, { host, max = Infinity, keys = [] } = {}) {
   const t = await reader.tip(market), root = t.state.generalStateCID;
   const load = volumeLoader(reader.volumes, sdk.decodeDagCbor);
   const offers = new Map(), leases = [];
-  for await (const [key, text] of list(load, root, "offer/")) offers.set(key.slice(6), text);
-  for await (const [key, text] of list(load, root, "lease/")) {
-    const [, host, ...path] = key.split("/");
-    const lease = parseLease(text);
+  let complete = true;
+  const add = (key, text) => {
+    const [, host, ...path] = key.split("/"), lease = parseLease(text);
     if (lease) leases.push({ key, text, host, path: path.join("/"), ...lease, live: lease.until > t.height + 1n });
+  };
+  if (host !== undefined) {
+    const offer = await get(load, root, offerKey(host));
+    if (offer !== undefined) offers.set(host, offer);
+    for await (const [key, text] of list(load, root, leaseKey(host, ""))) add(key, text);
+  } else {
+    for await (const [key, text] of list(load, root, "offer/")) { if (offers.size >= max) { complete = false; break; } offers.set(key.slice(6), text); }
+    let read = 0;
+    for await (const [key, text] of list(load, root, "lease/")) { if (read++ >= max) { complete = false; break; } add(key, text); }
+    if (!complete) for (const key of new Set(keys)) {
+      if (leases.some((l) => l.key === key)) continue;
+      const text = await get(load, root, key);
+      if (text !== undefined) add(key, text);
+    }
   }
   const left = async (host) => { const paths = []; for await (const [key] of list(load, root, genesisKey(host, ""))) paths.push(key.split("/").slice(2).join("/")); return paths; };
-  return { height: t.height, hash: t.hash, offers, leases, left, genesis: (host, path) => get(load, root, genesisKey(host, path)) };
+  return { height: t.height, hash: t.hash, offers, leases, complete, left, genesis: (host, path) => get(load, root, genesisKey(host, path)) };
 }
 
 /** Why `value` (an order value) is no genesis for `path` within `terms` (an offer's, or a lease's needs), or undefined: a buyer asks before paying, a host before hosting. */

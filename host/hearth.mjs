@@ -493,8 +493,21 @@ export function installedSeller({ platform, home }) {
  */
 export const sellerFiles = ({ root, key }) => {
   const dir = root ? join(root, "hearth") : dirname(key);
-  return { dir, pid: join(dir, "seller.pid"), closing: join(dir, "closing"), reopen: join(dir, "reopen") };
+  return { dir, pid: join(dir, "seller.pid"), closing: join(dir, "closing"), reopen: join(dir, "reopen"), offer: join(dir, "offer-sent.json") };
 };
+
+/**
+ * The last offer a seller sent, kept in `file` until it is seen on the
+ * market: `mark(nonce)`, `clear()`, and `read()`, `{ nonce, at }` (a BigInt,
+ * and ms) while it may still land, undefined after an hour.
+ */
+export function offerSent(file) {
+  return {
+    mark: (nonce) => writeFileSync(file, JSON.stringify({ nonce: String(nonce), at: Date.now() })),
+    clear: () => rmSync(file, { force: true }),
+    read() { try { const { nonce, at } = JSON.parse(readFileSync(file, "utf8")); return Date.now() - at < 3_600_000 ? { nonce: BigInt(nonce), at } : undefined; } catch { return undefined; } },
+  };
+}
 
 /**
  * The operator put the offer on sale again (`hearth sell`, or `--install`

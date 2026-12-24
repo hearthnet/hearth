@@ -122,18 +122,21 @@ function specIn(sdk, entries, cid) {
 /** Every CID linked from `root` through `entries` (CID → bytes), `root` included, never through `skip`. */
 function reachable(sdk, entries, root, skip) {
   const seen = new Set([root]), queue = [root];
-  const links = (node, out) => {
-    if (Array.isArray(node)) for (const x of node) links(x, out);
-    else if (isObject(node) && !(node instanceof Uint8Array)) {
+  // Not by recursion: a buyer may nest a node as deep as it likes.
+  const links = (root) => {
+    const out = [], nodes = [root];
+    while (nodes.length) {
+      const node = nodes.pop();
+      if (node === null || typeof node !== "object" || node instanceof Uint8Array) continue;
       if (typeof node.rawCID === "string") out.push(node.rawCID);
-      else for (const x of Object.values(node)) links(x, out);
+      else for (const x of Object.values(node)) nodes.push(x);
     }
     return out;
   };
   while (queue.length) {
     let node;
     try { node = sdk.decodeDagCbor(entries.get(queue.pop())); } catch { continue; }
-    for (const cid of links(node, [])) if (cid !== skip && !seen.has(cid)) { seen.add(cid); queue.push(cid); }
+    for (const cid of links(node)) if (cid !== skip && !seen.has(cid)) { seen.add(cid); queue.push(cid); }
   }
   return seen;
 }

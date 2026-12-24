@@ -86,7 +86,7 @@ const { formatTerms, leaseMarket, leaseMismatch, offerKey, parseTerms } = await 
 const { isHTTPS } = await import(join(HERE, "../client/records.mjs"));
 const { recordsBody, submit, keyFileJSON } = await import(join(HERE, "../client/tx.mjs"));
 const { ordered, sellerChains, fundingMessage, fundingStep, burn, burnChain, parseAmount, rpcPort, nodeSecret, authedFetch,
-  nodeVersion, chainSync, ensureKey, operatorRPC, sellerFiles, startsReopened, parseSize, offerTerms, unservedParents, DEFAULT_STORAGE_RATE, DEFAULT_STORAGE_BUDGET, PROMISE_PERCENT } = await import(join(HERE, "hearth.mjs"));
+  nodeVersion, chainSync, ensureKey, operatorRPC, sellerFiles, startsReopened, offerSent, parseSize, offerTerms, unservedParents, DEFAULT_STORAGE_RATE, DEFAULT_STORAGE_BUDGET, PROMISE_PERCENT } = await import(join(HERE, "hearth.mjs"));
 const { paidChains, promiseLines, report, REMOTE_STORAGE } = await import(join(HERE, "status.mjs"));
 const { launchPins, launchPinsFile } = await import(join(HERE, "launch.mjs"));
 const { genesisFiles, hostState, leasePass } = await import(join(HERE, "leases.mjs"));
@@ -179,12 +179,13 @@ async function listInFragment(chains) {
  * Sends its writes once the key holds the market coin for them. Until then
  * it says what to send (or to earn it with `hearth earn`), and waits.
  */
-async function send(actions) {
+async function send(actions, sending = () => {}) {
   const n = node();
   const [{ nonce, balance }, info] = await Promise.all([n.account(marketPath, self), n.api("/api/chain/info", marketPath)]);
   const fee = BigInt(args.fee ?? info.minRelayFee ?? 1);
   const short = fundingMessage({ address: self, need: { chain: marketPath, amount: fee, balance }, interval: args.interval });
   if (short) throw new Error(short);
+  sending(nonce);
   return submit(sdk, rpcURL(), recordsBody({ signer: self, nonce, chainPath: marketPath.split("/"), actions, fee }), privateKey, authed);
 }
 
@@ -221,7 +222,7 @@ async function ensureOffer(m) {
   const old = m.offers.get(self), offer = await nextOffer(m, old);
   if (offer === undefined) return false;
   const write = { key: offerKey(self), ...(old === undefined ? {} : { oldValue: old }), ...(offer === null ? {} : { newValue: offer }) };
-  log(offer === null ? "closing the offer: its node serves none of the chains it sells under" : `${old === undefined ? "writing" : "changing"} the offer: ${offer.replaceAll("\n", ", ")}`, await send([write]));
+  log(offer === null ? "closing the offer: its node serves none of the chains it sells under" : `${old === undefined ? "writing" : "changing"} the offer: ${offer.replaceAll("\n", ", ")}`, await send([write], offer === null ? undefined : (nonce) => offerOut.mark(nonce)));
   return true;
 }
 
@@ -236,6 +237,11 @@ async function ensureBurn() {
     const done = await burn({ sdk, node: rpcURL(), fetchImpl: authed, privateKey, chain: burnOn, amount: burnAmount, atLeast: true, fee: args.fee });
     if (done) log(`burning ${done.amount} on ${burnOn} to ${done.to} (burned so far ${done.burned}, --burn ${burnAmount})`, done.tx);
   } catch (e) { log("could not burn (will retry)", e.message); }
+}
+
+/** The Volumes the sponsor sold pins of: never unpinned, though a launch pinned them first. */
+function sponsored() {
+  try { return JSON.parse(readFileSync(join(sponsorDir, "storage.json"), "utf8")).flatMap((r) => [r.root, ...(r.volumes ?? [])]); } catch { return []; }
 }
 
 // ---- one pass ----
@@ -324,10 +330,11 @@ async function pass() {
   let ready = closing || await fund(false);
   if (ready) startSponsor();
   const n = node();
-  const m = await leaseMarket(sdk, n, marketPath).catch((e) => {
+  const m = await leaseMarket(sdk, n, marketPath, { host: self }).catch((e) => {
     throw e.status === 404 ? Object.assign(new Error(`waiting for the node to host ${marketPath}`), { waiting: true }) : e;
   });
   const open = m.offers.has(self);
+  if (open) offerOut.clear();
   if (!ready) {
     // Its first write waits for its fee (`fund`); once its offer is out,
     // lattice-sponsor serves it, and a write short of coin says so.
@@ -351,10 +358,16 @@ async function pass() {
 
   // The market, the parents it sells under and every chain it hosts this
   // pass, with the chains above each; then each leased genesis not launched yet.
-  const clear = await leasePass({ sdk, m, self, rpc, running, state, log, list: (paths) => listInFragment(sellerChains({ market: marketPath, owed: paths, under })) });
+  const clear = await leasePass({ sdk, m, self, rpc, running, state, log, others: sponsored, list: (paths) => listInFragment(sellerChains({ market: marketPath, owed: paths, under })) });
 
   if (closing) {
-    if (open) log("closing: waiting for the close of the offer (run hearth stop again if it does not land)");
+    // Closed here too: one sent just before `hearth stop` can land after it.
+    if (open) {
+      try { log("closing the offer", await send([{ key: offerKey(self), oldValue: m.offers.get(self) }])); }
+      catch (e) { log("closing: waiting for the close of the offer to land:", e.message); }
+      return;
+    }
+    if (offerOut.read()) log("closing: the last offer sent may still land, so it waits to close it");
     else if (!paid.size && !state.paths.size && !clear.length) {
       const { fragment, condition } = await readFragment();
       if (fragment.hostedChains) await rpc(FRAGMENT, undefined, "DELETE", condition);
@@ -372,7 +385,7 @@ async function pass() {
 }
 
 // `hearth stop` finds this process by its pid, beside the node.
-const files = sellerFiles({ root, key: resolve(args.key) });
+const files = sellerFiles({ root, key: resolve(args.key) }), offerOut = offerSent(files.offer);
 if (startsReopened({ resume: args.resume, files })) log("put on sale by the operator: not closing");
 
 mkdirSync(files.dir, { recursive: true });
