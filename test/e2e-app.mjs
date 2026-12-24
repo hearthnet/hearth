@@ -63,7 +63,7 @@ const web = createServer((req, res) => {
 try {
   await until("the node", async () => (await fetch(`${node}/health`)).ok, 120);
   writeFileSync(join(root, "miner.json"), JSON.stringify({ worker: "cpu", workers: 1, batchSize: 100000, recipients: { Nexus: miner.address, [PARENT]: faucet.address, [MARKET]: miner.address } }));
-  children.push(spawn(join(dirname(LATTICE), "lattice-miner"), ["run", "--node", `http://127.0.0.1:${BASE + 1}`, "--cookie-file", cookie, "--config", join(root, "miner.json")], { stdio: ["ignore", log, log] }));
+  children.push(spawn(LATTICE, ["mine", "run", "--root", root], { stdio: ["ignore", log, log] }));
   await until("coin", async () => (await r.account(MARKET, bank.address)).balance > 0n && (await r.account(PARENT, faucet.address)).balance > 6000n);
   for (const host of [honest, boaster]) {
     await send(bank, MARKET, (nonce) => buildTransferBody({ from: bank.address, to: host.address, amount: 1000n, nonce, chainPath: MARKET.split("/"), fee: 1n }));
@@ -99,7 +99,7 @@ try {
   const spec = chainSpec({ maxBlockSize: 100000, targetBlockTime: 2000, maxStateGrowth: 100000, maxNumberOfTransactionsPerBlock: 100, premineCoin: 1000 }), first = [];
   for (const [host, name] of [[honest, "steady"], [boaster, "sorry"]]) {
     const path = `${PARENT}/${name}`, { cid, value } = mintGenesis(buildChildGenesis, { spec, path, premineTo: bank.address, parentStateCID: (await r.tip(PARENT)).block.postStateCID });
-    const m = await market(); await write(bank, startLease(sdk, { m, host: host.address, terms: m.offers.get(host.address), path, value, buyer: bank.address, periods: 20n }));
+    const m = await market(); await write(bank, await startLease(sdk, { m, host: host.address, terms: m.offers.get(host.address), path, value, buyer: bank.address, periods: 20n }));
     await until(`${name}'s lease`, async () => (await market()).leases.some((l) => l.path === path)); first.push([path, cid]);
   }
   for (const [path, genesis] of first) {

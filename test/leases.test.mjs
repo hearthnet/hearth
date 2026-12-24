@@ -17,8 +17,10 @@ const who = (n) => sdk.accountFromPrivateKey(new Uint8Array(32).fill(n)).address
 const [HOST, ANN, BOB] = [who(1), who(2), who(3)], PATH = "Nexus/testnet/app";
 const T = { price: 100n, period: 60n, throughput: 200000n, storage: 1000000n, hashrate: 5000n, sells: "new", under: ["Nexus", "Nexus/testnet"] }, TERMS = formatTerms(T);
 const G1 = mint(PATH), G2 = mint(PATH, { timestamp: 1_800_000_001_000 });
-const lease = (g, until, buyer, height) => ({ key: leaseKey(HOST, PATH), text: formatLease({ genesis: g.cid, until, buyer, hashrate: 5000n }), host: HOST, path: PATH, genesis: g.cid, until, buyer, hashrate: 5000n, live: until > height + 1n });
-const market = (height, leases = [], left = []) => ({ height, offers: new Map([[HOST, TERMS]]), leases, left: async () => left.map((g) => g.cid), genesis: async (_, cid) => left.find((g) => g.cid === cid)?.value });
+// The minted chains: 1 MB blocks a minute, 1 MB of new state a block.
+const NEEDS = { throughput: 16667n, storage: 1000000n };
+const lease = (g, until, buyer, height, more = {}) => { const l = { genesis: g.cid, until, buyer, hashrate: 5000n, ...NEEDS, ...more }; return { key: leaseKey(HOST, PATH), text: formatLease(l), host: HOST, path: PATH, ...l, live: until > height + 1n }; };
+const market = (height, leases = [], left = []) => ({ height, offers: new Map([[HOST, TERMS]]), leases, left: async () => left.map((g) => g.path ?? PATH), genesis: async (_, path) => left.find((g) => (g.path ?? PATH) === path)?.value });
 
 test("chain/spec-v4.json names chain/policy-v4.wasm", () => {
   const cid = moduleCID(sdk, readFileSync(new URL("../chain/policy-v4.wasm", import.meta.url)).toString("base64"));
@@ -29,23 +31,28 @@ test("chain/spec-v4.json names chain/policy-v4.wasm", () => {
 test("terms and leases read back as written, and nothing else parses", () => {
   assert.deepEqual(parseTerms(TERMS), T);
   for (const bad of [`${TERMS}\n`, TERMS.replace("sells new", "sells all"), TERMS.replace("price 100", "price 0"), TERMS.replace("period 60", "period 060"), TERMS.split("\nunder")[0], undefined]) assert.equal(parseTerms(bad), undefined);
-  assert.deepEqual(parseLease(formatLease({ genesis: G1.cid, until: 5n, buyer: ANN, hashrate: 7n })), { genesis: G1.cid, until: 5n, buyer: ANN, hashrate: 7n });
-  for (const bad of ["", `${G1.cid} 5 ${ANN}`, `${G1.cid} 05 ${ANN} 7`, `${G1.cid} 5 ${ANN} x`, `${G1.cid} 5 ${ANN} 7 8`, undefined]) assert.equal(parseLease(bad), undefined);
+  const L = { genesis: G1.cid, until: 5n, buyer: ANN, hashrate: 7n, throughput: 8n, storage: 9n }; assert.deepEqual(parseLease(formatLease(L)), L);
+  for (const bad of ["", `${G1.cid} 5 ${ANN} 7 8`, `${G1.cid} 05 ${ANN} 7 8 9`, `${G1.cid} 5 ${ANN} x 8 9`, `${G1.cid} 5 ${ANN} 7 8 9 10`, `${G1.cid} 5 ${ANN} 7 8 `, undefined]) assert.equal(parseLease(bad), undefined);
 });
 
-test("a buyer is stopped before signing what the host would not run", () => {
+test("a buyer is stopped before signing what the host would not run", async () => {
   const ask = (o = {}, m = market(10n)) => startLease(sdk, { m, host: HOST, terms: TERMS, path: PATH, value: G1.value, buyer: ANN, ...o });
-  assert.equal(ask({ periods: 2n }).until, 131n); assert.deepEqual(ask({ periods: 2n }).payments, [{ to: HOST, amount: 200n }]);
-  assert.throws(() => ask({ path: "Nexus/testnet/other" }), /would not run/, "a genesis for another path");
-  assert.throws(() => ask({ terms: TERMS.replace("storage 1000000", "storage 1") }), /storage/);
-  assert.throws(() => ask({ terms: TERMS.replace("sells new", "sells renewals") }), /only renewals/);
-  assert.throws(() => ask({}, market(10n, [lease(G2, 50n, BOB, 10n)])), /leased at this host until market block 50/);
-  assert.equal(ask({}, market(60n, [lease(G2, 50n, BOB, 60n)])).actions[1].oldValue, `${G2.cid} 50 ${BOB} 5000`, "an ended one is replaced");
+  const two = await ask({ periods: 2n }); assert.equal(two.until, 131n); assert.deepEqual(two.payments, [{ to: HOST, amount: 200n }]);
+  assert.equal(two.actions[1].newValue, `${G1.cid} 131 ${ANN} 5000 16667 1000000`, "it says what the chain needs, rounded up");
+  await assert.rejects(ask({ path: "Nexus/testnet/other" }), /would not run/, "a genesis for another path");
+  await assert.rejects(ask({ terms: TERMS.replace("storage 1000000", "storage 1") }), /storage/);
+  await assert.rejects(ask({ terms: TERMS.replace("sells new", "sells renewals") }), /only renewals/);
+  await assert.rejects(ask({}, market(10n, [lease(G2, 50n, BOB, 10n)])), /leased at this host until market block 50/);
+  const over = await ask({}, market(60n, [lease(G2, 50n, BOB, 60n)], [G2]));
+  assert.equal(over.actions[1].oldValue, lease(G2, 50n, BOB, 60n).text, "an ended one is replaced"); assert.equal(over.actions[2].oldValue, G2.value, "and what it left");
+  await assert.rejects(ask({}, market(60n, [lease(G1, 50n, ANN, 60n)])), /your lease of this chain has ended/);
   assert.equal(renewLease({ m: market(10n), lease: lease(G1, 50n, ANN, 10n), terms: TERMS }).until, 110n);
   assert.equal(renewLease({ m: market(90n), lease: lease(G1, 50n, ANN, 90n), terms: TERMS }).until, 151n, "a lapsed one from the next block");
   const less = { m: market(10n), lease: lease(G1, 50n, ANN, 10n), terms: TERMS.replace("hashrate 5000", "hashrate 1000") };
-  assert.throws(() => renewLease({ ...less, payer: BOB }), /promises 1000 hashes a second, less than this lease's 5000: only its buyer/);
-  assert.match(renewLease({ ...less, payer: ANN }).actions[1].newValue, / 1000$/);
+  assert.throws(() => renewLease({ ...less, payer: BOB }), /promises 1 kH\/s, less than this lease's 5 kH\/s: only its buyer/);
+  assert.equal(parseLease(renewLease({ ...less, payer: ANN }).actions[1].newValue).hashrate, 1000n);
+  assert.equal(parseLease(renewLease({ ...less, terms: TERMS.replace("hashrate 5000", "hashrate 9000"), payer: BOB }).actions[1].newValue).hashrate, 5000n, "at the rate it has: a higher one costs all the time left");
+  assert.throws(() => renewLease({ ...less, terms: TERMS.replace("storage 1000000", "storage 9"), payer: ANN }), /no longer takes chains as large/);
 });
 
 /** A host over a node that runs the first genesis launched at a path until the path is dropped; `again` starts it anew on the same disk. */
@@ -88,7 +95,7 @@ test("a replacement that settles is run instead, once", async () => {
 test("what ended is dropped and cleared after it settles, its genesis too when never taken", async () => {
   const n = hostNode(), short = (h) => lease(G1, 12n, ANN, h);
   assert.deepEqual(await n.pass(market(10n, [short(10n)], [G1])), []);
-  assert.deepEqual((await n.pass(market(12n, [short(12n)], [G1]))).map((w) => w.key), [leaseKey(HOST, PATH), genesisKey(HOST, G1.cid)]);
+  assert.deepEqual((await n.pass(market(12n, [short(12n)], [G1]))).map((w) => w.key), [leaseKey(HOST, PATH), genesisKey(HOST, PATH)]);
   assert.deepEqual(n.hosted, [PATH]); await n.pass(market(11n + SETTLED)); assert.deepEqual(n.hosted, []);
 });
 
@@ -97,7 +104,7 @@ const lease2 = (g, path, until, height) => ({ ...lease(g, until, BOB, height), p
 test("a host starting again keeps its chains, and launches nothing from the market it already cleared", async () => {
   const n = hostNode();
   await n.pass(market(10n, [ANNS(10n)], [G1]));
-  assert.deepEqual((await n.pass(market(10n + SETTLED, [ANNS(30n)], [G1]))).map((w) => w.key), [genesisKey(HOST, G1.cid)], "taken, so cleared");
+  assert.deepEqual((await n.pass(market(10n + SETTLED, [ANNS(30n)], [G1]))).map((w) => w.key), [genesisKey(HOST, PATH)], "taken, so cleared");
   n.again(31n);
   await n.pass(market(31n)); assert.deepEqual(n.hosted, [PATH], "a lease missing at its first look drops nothing");
   n.runs.clear();   // the node lost its data: only the host's copy is left
@@ -106,7 +113,7 @@ test("a host starting again keeps its chains, and launches nothing from the mark
 
 test("an ended lease's pins go, but not what another lease or the sponsor needs", async () => {
   const n = hostNode(), NOW = "Nexus/testnet/now", G3 = mint(NOW, { timestamp: 1_900_000_000_000 });
-  await n.pass(market(10n, [lease(G1, 12n, ANN, 10n), lease2(G3, NOW, 500n, 10n)], [G1, G3]));
+  await n.pass(market(10n, [lease(G1, 12n, ANN, 10n), lease2(G3, NOW, 500n, 10n)], [G1, { ...G3, path: NOW }]));
   assert.ok(n.pins.has(G1.cid) && n.pins.has(MODULE_CID));
   await n.pass(market(40n, [lease2(G3, NOW, 500n, 40n)]));
   assert.ok(!n.pins.has(G1.cid) && n.pins.has(G3.cid) && n.pins.has(MODULE_CID) && n.pins.has("bafythesponsors"));
@@ -114,22 +121,34 @@ test("an ended lease's pins go, but not what another lease or the sponsor needs"
   assert.deepEqual(n.hosted, [NOW]);
 });
 
-test("a lease whose genesis no node could start is said once, never hosted, and cleared off the market", async () => {
-  const n = hostNode(), bad = { cid: G1.cid, value: "{}" }, other = lease2(G2, "Nexus/testnet/elsewhere", 500n, 10n);
-  assert.deepEqual((await n.pass(market(10n, [ANNS(10n)], [bad]))).map((w) => w.key), [genesisKey(HOST, G1.cid)]);
-  await n.pass(market(11n, [ANNS(11n)], [bad]));
+test("a lease with no genesis, or a bad one, is said once and not hosted; its buyer may still leave a good one", async () => {
+  const n = hostNode(), bad = { value: "{}" };
+  assert.deepEqual(await n.pass(market(10n, [ANNS(10n)], [bad])), [], "left for its buyer to replace"); await n.pass(market(11n, [ANNS(11n)], [bad]));
   assert.deepEqual(n.hosted, []); assert.equal(n.logs.filter((l) => /cannot host/.test(l)).length, 1);
-  await n.pass(market(12n, [other], [G2])); assert.deepEqual(n.hosted, [], "a genesis made for another path");
+  await n.pass(market(12n, [ANNS(12n)])); assert.match(n.logs.at(-1), /its genesis is not on the market/);
+  await n.pass(market(13n, [ANNS(13n)], [G1])); assert.equal(n.runs.get(PATH), G1.cid);
 });
 
-test("a lease with no contents left on the market is hosted all the same: peers may serve its chain", async () => {
-  const n = hostNode(); await n.pass(market(10n, [ANNS(10n)])); assert.deepEqual(n.hosted, [PATH]); assert.deepEqual(n.launches, []);
+test("another's lease naming the same genesis, before or beside it, keeps nobody's chain from running", async () => {
+  const EVES = "Nexus/testnet/0eve", eve = (h, until = 500n) => lease2(G1, EVES, until, h), junk = { path: EVES, value: "garbage" };
+  const beside = hostNode(); await beside.pass(market(10n, [eve(10n), ANNS(10n)], [junk, G1])); assert.equal(beside.runs.get(PATH), G1.cid); assert.deepEqual(beside.hosted, [PATH]);
+  const before = hostNode(); await before.pass(market(10n, [eve(10n)], [junk])); await before.pass(market(11n, [eve(11n), ANNS(11n)], [junk, G1])); assert.equal(before.runs.get(PATH), G1.cid);
+  await before.pass(market(12n, [eve(12n), ANNS(12n)], [{ ...G1, path: EVES }, G1])); assert.deepEqual(before.hosted, [PATH], "nor is the genesis run at another path");
+});
+
+test("a chain that needs more than its lease says is not hosted, whatever the host sells now", async () => {
+  const n = hostNode(); await n.pass(market(10n, [lease(G1, 500n, ANN, 10n, { storage: 999_999n })], [G1])); assert.deepEqual(n.hosted, []); assert.match(n.logs.at(-1), /cannot host .*storage/);
+});
+
+test("a chain hosted before a restart that lost the host's copy goes on while it is paid", async () => {
+  const n = hostNode(); n.hosted = [PATH]; n.runs.set(PATH, G1.cid); n.again(10n);
+  await n.pass(market(11n, [ANNS(11n)])); assert.deepEqual(n.hosted, [PATH]); assert.equal(n.runs.get(PATH), G1.cid);
 });
 
 test("a pass clears no more than fits in a block, whatever buyers left", async () => {
-  const n = hostNode(), left = Array.from({ length: 5 }, (_, i) => ({ cid: `bafy${i}`, value: "x".repeat(150_000) }));
+  const n = hostNode(), left = Array.from({ length: 5 }, (_, i) => ({ path: `Nexus/${i}`, value: "x".repeat(150_000) }));
   assert.equal((await n.pass(market(10n, [], left))).length, 2);
-  assert.equal((await n.pass(market(10n, [], [{ cid: "bafybig", value: "x".repeat(900_000) }]))).length, 1, "one too big for that goes alone");
+  assert.equal((await n.pass(market(10n, [], [{ path: "Nexus/big", value: "x".repeat(900_000) }]))).length, 1, "one too big for that goes alone");
 });
 
 test("`hearth stop` closes the offer past the seller's own waiting write: sent again, dearer when outbid, until it lands", async () => {

@@ -1,16 +1,17 @@
 // The lease market (policy-v4/src/lib.rs): who is owed what is the chain's
 // state, read as it is.
 //
-//   offer/<host>                  the host's terms (`OFFER_LINES`, then its parents)
-//   lease/<host>/<path>           `<genesis CID> <until> <buyer> <hashrate>`: owed below market block `until`,
-//                                 the chain promised `hashrate` hashes a second, whoever mines it
-//   genesis/<host>/<genesis CID>  the order value (records.mjs, `formatOrderValue`), until the host takes it
+//   offer/<host>           the host's terms (`OFFER_LINES`, then its parents)
+//   lease/<host>/<path>    `<genesis CID> <until> <buyer> <hashrate> <throughput> <storage>`: owed below
+//                          market block `until`, the chain promised `hashrate` hashes a second, whoever
+//                          mines it; the last two are what it needs, in the offer's units (`needsOf`)
+//   genesis/<host>/<path>  the order value (records.mjs, `formatOrderValue`), until the host takes it
 import { bytesBefore, decimal, isAddress, isPath, overLimits, parentOf, parseGenesis, parseOrderValue } from "./records.mjs";
-import { creditedHashrate, workOf } from "./mining.mjs";
+import { creditedHashrate, formatRate, workOf } from "./mining.mjs";
 import { list, get, volumeLoader } from "./state.mjs";
 
 /** The CID of chain/policy-v4.wasm: the policy whose records these are. */
-export const LEASE_POLICY = "bafyreiabvlalza6pqtuuue6agziponlxonhvq372uhklz3pn3lip6iycqy";
+export const LEASE_POLICY = "bafyreid6bingnyq2agysso6r7cxiv5idbyytxriov3utvamh7ztlxi6aya";
 
 /** Why this version must not work on the market `path` whose spec is `spec` (its policy not exactly LEASE_POLICY), or undefined. */
 export function leaseMismatch(spec, path) {
@@ -22,7 +23,7 @@ export function leaseMismatch(spec, path) {
 
 export const offerKey = (host) => `offer/${host}`;
 export const leaseKey = (host, path) => `lease/${host}/${path}`;
-export const genesisKey = (host, cid) => `genesis/${host}/${cid}`;
+export const genesisKey = (host, path) => `genesis/${host}/${path}`;
 
 const NUMBERS = ["price", "period", "throughput", "storage", "hashrate"];
 
@@ -43,18 +44,23 @@ export function parseTerms(text) {
   return t.price > 0n && t.period > 0n && ["new", "renewals"].includes(t.sells) && t.under.length && t.under.every(isPath) && formatTerms(t) === text ? t : undefined;
 }
 
-export const formatLease = ({ genesis, until, buyer, hashrate }) => `${genesis} ${until} ${buyer} ${hashrate}`;
+/** What a chain with `spec` needs of a host, in an offer's units: bytes a second of blocks, rounded up, and bytes of state growth a block. */
+export const needsOf = (spec) => ({ throughput: (BigInt(spec.maxBlockSize) * 1000n + BigInt(spec.targetBlockTime) - 1n) / BigInt(spec.targetBlockTime), storage: BigInt(spec.maxStateGrowth) });
+
+export const formatLease = ({ genesis, until, buyer, hashrate, throughput, storage }) => `${genesis} ${until} ${buyer} ${hashrate} ${throughput} ${storage}`;
 export function parseLease(text) {
-  const [genesis, until, buyer, hashrate, ...more] = text?.split(" ") ?? [];
-  return !more.length && isAddress(genesis) && isAddress(buyer) && decimal(until) !== undefined && decimal(hashrate) !== undefined ? { genesis, until: decimal(until), buyer, hashrate: decimal(hashrate) } : undefined;
+  const [genesis, until, buyer, ...sizes] = text?.split(" ") ?? [], [hashrate, throughput, storage] = sizes.map(decimal);
+  return isAddress(genesis) && isAddress(buyer) && decimal(until) !== undefined && sizes.length === 3 && storage !== undefined && throughput !== undefined && hashrate !== undefined
+    ? { genesis, until: decimal(until), buyer, hashrate, throughput, storage } : undefined;
 }
 
 /**
  * The market at its tip, over a `reader` (market.mjs): `{ height, hash,
  * offers, leases, genesis }`. `offers` maps each host to its terms' text,
- * `leases` lists `{ key, text, host, path, genesis, until, buyer, hashrate, live }`
- * (`live`: owed in the next block), `genesis(host, cid)` reads what a
- * buyer left for its host, and `left(host)` lists the CIDs of all of it.
+ * `leases` lists `{ key, text, host, path, genesis, until, buyer, hashrate, throughput,
+ * storage, live }` (`live`: owed in the next block), `genesis(host, path)`
+ * reads what a buyer left for its host, and `left(host)` lists the paths of
+ * all of it.
  */
 export async function leaseMarket(sdk, reader, market) {
   const t = await reader.tip(market), root = t.state.generalStateCID;
@@ -66,11 +72,11 @@ export async function leaseMarket(sdk, reader, market) {
     const lease = parseLease(text);
     if (lease) leases.push({ key, text, host, path: path.join("/"), ...lease, live: lease.until > t.height + 1n });
   }
-  const left = async (host) => { const cids = []; for await (const [key] of list(load, root, genesisKey(host, ""))) cids.push(key.split("/")[2]); return cids; };
-  return { height: t.height, hash: t.hash, offers, leases, left, genesis: (host, cid) => get(load, root, genesisKey(host, cid)) };
+  const left = async (host) => { const paths = []; for await (const [key] of list(load, root, genesisKey(host, ""))) paths.push(key.split("/").slice(2).join("/")); return paths; };
+  return { height: t.height, hash: t.hash, offers, leases, left, genesis: (host, path) => get(load, root, genesisKey(host, path)) };
 }
 
-/** Why `value` (an order value) is no genesis `terms` takes at `path`, or undefined: a buyer asks before paying, a host before hosting. */
+/** Why `value` (an order value) is no genesis for `path` within `terms` (an offer's, or a lease's needs), or undefined: a buyer asks before paying, a host before hosting. */
 export function genesisProblem(sdk, { value, path, terms, cid }) {
   const parsed = parseOrderValue(value);
   const genesis = parsed.error ? parsed : parseGenesis(sdk, parsed, path);
@@ -87,7 +93,7 @@ const assertTerms = (host, terms) => ({ key: offerKey(host), oldValue: terms, ne
  * next block. Throws, before anything is signed, when the genesis would not
  * be hosted or the path is taken.
  */
-export function startLease(sdk, { m, host, terms, path, value, buyer, periods = 1n }) {
+export async function startLease(sdk, { m, host, terms, path, value, buyer, periods = 1n }) {
   const t = parseTerms(terms);
   if (!t) throw new Error("the host's terms do not parse");
   if (t.sells !== "new") throw new Error("this host takes no new chains now, only renewals");
@@ -96,27 +102,38 @@ export function startLease(sdk, { m, host, terms, path, value, buyer, periods = 
   if (why) throw new Error(`this host would not run this genesis: ${why}`);
   const old = m.leases.find((l) => l.host === host && l.path === path);
   if (old?.live) throw new Error(`${path} is leased at this host until market block ${old.until}`);
-  const genesis = parseOrderValue(value).genesis, until = m.height + 1n + periods * t.period, amount = periods * t.price;
+  // An ended lease of the same genesis and buyer can only be renewed, and its host may be deleting that chain now.
+  const parsed = parseOrderValue(value), { genesis } = parsed;
+  if (old?.genesis === genesis && old.buyer === buyer) throw new Error(`your lease of this chain has ended: once this host clears it, start it again, or renew it now`);
+  const left = await m.genesis(host, path), until = m.height + 1n + periods * t.period, amount = periods * t.price;
   return {
     until,
-    actions: [assertTerms(host, terms), { key: leaseKey(host, path), ...(old ? { oldValue: old.text } : {}), newValue: formatLease({ genesis, until, buyer, hashrate: t.hashrate }) },
-      { key: genesisKey(host, genesis), newValue: value }],
+    actions: [assertTerms(host, terms), { key: leaseKey(host, path), ...(old ? { oldValue: old.text } : {}), newValue: formatLease({ genesis, until, buyer, hashrate: t.hashrate, ...needsOf(parseGenesis(sdk, parsed, path).spec) }) },
+      { key: genesisKey(host, path), ...(left === undefined ? {} : { oldValue: left }), newValue: value }],
     payments: [{ to: host, amount }],
   };
 }
 
 /**
  * The writes and payment for `periods` more of `lease` (as `leaseMarket`
- * lists it), from its end or the next block, at the hash rate the host
- * promises now. A lower one than the lease's is the buyer's alone to take
- * (`payer`).
+ * lists it), from its end or the next block, at the hash rate it has. A host
+ * that now promises less renews at that, for the buyer alone (`payer`).
  */
 export function renewLease({ m, lease, terms, payer, periods = 1n }) {
   const t = parseTerms(terms);
   if (!t) throw new Error("the host's terms do not parse");
-  if (t.hashrate < lease.hashrate && payer !== lease.buyer) throw new Error(`the host now promises ${t.hashrate} hashes a second, less than this lease's ${lease.hashrate}: only its buyer may renew at that`);
-  const from = lease.until > m.height + 1n ? lease.until : m.height + 1n, until = from + periods * t.period;
-  return { until, actions: [assertTerms(lease.host, terms), { key: lease.key, oldValue: lease.text, newValue: formatLease({ ...lease, until, hashrate: t.hashrate }) }], payments: [{ to: lease.host, amount: periods * t.price }] };
+  const why = noRenewal(lease, t, payer);
+  if (why) throw new Error(why);
+  const from = lease.until > m.height + 1n ? lease.until : m.height + 1n, until = from + periods * t.period, hashrate = t.hashrate < lease.hashrate ? t.hashrate : lease.hashrate;
+  return { until, actions: [assertTerms(lease.host, terms), { key: lease.key, oldValue: lease.text, newValue: formatLease({ ...lease, until, hashrate }) }], payments: [{ to: lease.host, amount: periods * t.price }] };
+}
+
+/** Why `payer` cannot renew `lease` at the terms `t`, or undefined. */
+export function noRenewal(lease, t, payer) {
+  if (!t.under.includes(parentOf(lease.path))) return "this host no longer sells under this chain's parent";
+  if (t.throughput < lease.throughput || t.storage < lease.storage) return "this host no longer takes chains as large as this one";
+  if (t.hashrate < lease.hashrate && payer !== lease.buyer) return `this host now promises ${formatRate(t.hashrate)}, less than this lease's ${formatRate(lease.hashrate)}: only its buyer may renew at that`;
+  return undefined;
 }
 
 /** The write that removes an ended lease. */

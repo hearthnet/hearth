@@ -16,26 +16,26 @@ const who = (n) => sdk.accountFromPrivateKey(new Uint8Array(32).fill(n)).address
 const BUYER = who(1), HOST_A = who(2), HOST_B = who(3), OTHER = who(4);
 const terms = (price, more = {}) => formatTerms({ price, period: 1440n, throughput: 200000n, storage: 1000000n, hashrate: 1000n, sells: "new", under: ["Nexus", "Nexus/testnet"], ...more });
 const G = mint(APP), A = { host: HOST_A, terms: terms(10n) }, B = { host: HOST_B, terms: terms(20n) };
-const lease = (o = {}) => { const l = { host: HOST_A, path: APP, genesis: G.cid, until: 500n, buyer: BUYER, hashrate: 1000n, ...o }; return { ...l, key: leaseKey(l.host, l.path), text: formatLease(l), live: l.until > AT + 1n }; };
-const market = ({ leases = [], offers = [A, B], height = AT } = {}) => ({ height, leases, offers: new Map(offers.map((o) => [o.host, o.terms])) });
+const lease = (o = {}) => { const l = { host: HOST_A, path: APP, genesis: G.cid, until: 500n, buyer: BUYER, hashrate: 1000n, throughput: 16667n, storage: 1000000n, ...o }; return { ...l, key: leaseKey(l.host, l.path), text: formatLease(l), live: l.until > AT + 1n }; };
+const market = ({ leases = [], offers = [A, B], height = AT } = {}) => ({ height, leases, offers: new Map(offers.map((o) => [o.host, o.terms])), genesis: async () => undefined });
 const launch = (chosen, o = {}) => launchBody(sdk, { m: market(), chosen, payer: BUYER, nonce: 4n, path: APP, value: G.value, periods: 7n, chainPath: MARKET.split("/"), fee: 1n, ...o });
 const accepted = ({ body }, height = AT + 1n) => validate(context(sdk.encodeTransactionBody(body).bytes, { path: MARKET.split("/"), height }), policy);
 
-test("the market accepts a launch at one host, or two in one transaction whichever was picked first, landing now or late", () => {
+test("the market accepts a launch at one host, or two in one transaction whichever was picked first, landing now or late", async () => {
   for (const chosen of [[A], [A, B], [B, A]]) {
-    const sent = launch(chosen);
+    const sent = await launch(chosen);
     assert.ok(accepted(sent)); assert.ok(accepted(sent, AT + 500n));
     assert.deepEqual(sent.body.accountActions.slice(1).map((x) => [x.owner, x.delta]).sort(), chosen.map((c) => [c.host, c === A ? 70n : 140n]).sort());
     assert.deepEqual(sent.keys, chosen.map((c) => leaseKey(c.host, APP)).sort());
     const written = parseLease(sent.body.actions.find((a) => a.key === sent.keys[0]).newValue);
-    assert.deepEqual(written, { genesis: G.cid, until: AT + 1n + 7n * 1440n, buyer: BUYER, hashrate: 1000n }, "the promise is the one shown");
+    assert.deepEqual(written, { genesis: G.cid, until: AT + 1n + 7n * 1440n, buyer: BUYER, hashrate: 1000n, throughput: 16667n, storage: 1000000n }, "the promise is the one shown");
     assert.equal(sent.until, written.until);
   }
-  assert.throws(() => launch([A, A]), /each host once/);
+  await assert.rejects(launch([A, A]), /each host once/);
 });
 
-test("the market refuses a launch whose payment is short", () => {
-  const { body } = launch([A]);
+test("the market refuses a launch whose payment is short", async () => {
+  const { body } = await launch([A]);
   body.accountActions[1].delta -= 1n; body.accountActions[0].delta += 1n;
   assert.ok(!accepted({ body }));
 });

@@ -13,8 +13,8 @@ import * as sdk from "../vendor/lattice-sdk.js";
 import { loadGenesis } from "../vendor/lattice-genesis.js";
 import { TESTNET_MARKET, reader } from "../client/market.mjs";
 import { chainReaders, declaredNodes } from "../client/chains.mjs";
-import { deliveredHashrate, leaseMarket, leaseMismatch, parseTerms, promiseState, renewLease } from "../client/leases.mjs";
-import { moduleCID, isAddress, burnAddress, parentOf, pathFromNexus } from "../client/records.mjs";
+import { deliveredHashrate, leaseMarket, leaseMismatch, noRenewal, parseTerms, promiseState, renewLease } from "../client/leases.mjs";
+import { moduleCID, isAddress, burnAddress, pathFromNexus } from "../client/records.mjs";
 import { volumeLoader } from "../client/state.mjs";
 import { snippet } from "./snippet.mjs";
 import { uniqueNodes, nodesNow, chooseAnchor, disagreeMessage, blocksTime, CHECKPOINT_AFTER, WALK } from "./anchor.mjs";
@@ -211,7 +211,7 @@ async function check(m, lease) {
     return { ...got, state: promiseState(got, lease.hashrate) };
   } catch (e) {
     // The host takes a genesis off the market once its chain runs.
-    if (e === UNSERVED) return m.genesis(lease.host, lease.genesis).then((left) => ({ state: left === undefined ? "unserved" : "starting" }), () => ({ state: "unread" }));
+    if (e === UNSERVED) return m.genesis(lease.host, lease.path).then((left) => ({ state: left === undefined ? "unserved" : "starting" }), () => ({ state: "unread" }));
     console.error(e);
     return { state: "unread" };
   }
@@ -982,11 +982,10 @@ async function viewOrder(view, key, current) {
   // The hosts paid to run this genesis now, whoever pays.
   const hosting = m.leases.filter((l) => l.path === path && l.genesis === genesis && l.live);
 
-  // Keep it running: renew on the host's terms now. A renewal takes the hash rate promised now; a lower one is the buyer's alone to take.
-  const termsNow = m.offers.get(host), t = m.terms.get(host), owner = me?.address === lease.buyer;
-  const why = !t ? "This host's offer is closed, so it sells no more time." : !t.under.includes(parentOf(path)) ? "This host no longer sells under this chain's parent, so it sells no more time here."
-    : t.hashrate < lease.hashrate && !owner ? `This host now promises less (${formatRate(t.hashrate)}), and only the app's buyer may renew at that.` : undefined;
-  $("#keep").innerHTML = `<h2>Keep it running</h2><p class="muted">When paid time ends, this host stops hosting the chain and deletes it. ${why ?? `Anyone can pay for more time: each period is ${duration(t.period)} for ${fmt(t.price)} ${coinName}.${t.hashrate === lease.hashrate ? "" : ` Renewing changes the promise from ${formatRate(lease.hashrate)} to <b>${formatRate(t.hashrate)}</b>.`}`}</p>
+  // Keep it running: renew on the host's terms now. A renewal keeps the hash rate promised, or takes a lower one the host now offers, which only the buyer may.
+  const termsNow = m.offers.get(host), t = m.terms.get(host);
+  const no = t && noRenewal(lease, t, me?.address), why = !t ? "This host's offer is closed, so it sells no more time." : no ? `${no[0].toUpperCase()}${no.slice(1)}.` : undefined;
+  $("#keep").innerHTML = `<h2>Keep it running</h2><p class="muted">When paid time ends, this host stops hosting the chain and deletes it. ${why ?? `Anyone can pay for more time: each period is ${duration(t.period)} for ${fmt(t.price)} ${coinName}.${t.hashrate < lease.hashrate ? ` This host now promises less: renewing lowers it from ${formatRate(lease.hashrate)} to <b>${formatRate(t.hashrate)}</b>.` : ""}`}</p>
     ${why ? "" : `<div class="row"><div style="width:120px"><input id="more" type="number" min="1" value="7" aria-label="Periods"></div><button class="btn primary" id="renew">Pay for more</button><span class="small" id="renewNote"></span></div>`}`;
   $("#renew")?.addEventListener("click", async () => {
     const periods = BigInt(Math.max(1, Math.floor(Number($("#more").value) || 1))), button = $("#renew"), note = $("#renewNote");

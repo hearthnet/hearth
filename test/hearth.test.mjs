@@ -289,7 +289,7 @@ test("`hearth sell` runs lattice-sponsor beside the node with a key of its own, 
     assert.match(out, new RegExp(`blocks pay ${sponsor}`));
     assert.ok(ran.includes(`--key ${sponsorKey}`) && ran.includes(`--cookie-file ${join(node.root, "chains/Nexus/.cookie")}`), ran);
     assert.ok(ran.includes("--port 8650") && ran.includes("--host 127.0.0.1"), ran);
-    assert.ok(ran.includes(`--sell-storage --storage-rate ${DEFAULT_MARKET}=10240`) && ran.includes(`--pay-to ${seller}`) && !ran.includes("--funds"), ran);
+    assert.ok(ran.includes(`--sell-storage --storage-rate ${DEFAULT_MARKET}=10240`) && ran.includes(`--pay-to ${sponsor}`) && !ran.includes("--funds"), ran);
     assert.ok(ran.includes("--storage-budget 268435456"), `a budget of 256 MiB unless --storage-budget says: ${ran}`);
     assert.match(out, /sponsor on 127\.0\.0\.1:8650 only \(no --sponsor-url\)/);
     assert.equal(sponsorAlive, false, "the sponsor stops with the seller");

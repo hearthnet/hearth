@@ -15,7 +15,6 @@ import { genesisPins, launch, unpin } from "./launch.mjs";
 export const SETTLED = 20n;
 /** The most bytes of writes a pass sends: deleting a record carries it whole. */
 const CLEAR_BYTES = 400_000;
-const ANY_SIZE = { throughput: 1n << 128n, storage: 1n << 128n };
 
 /** The genesis contents a host keeps in `dir`, one file per CID: `{ all, save, forget }`. */
 export function genesisFiles(dir) {
@@ -42,13 +41,14 @@ export const hostState = ({ height, hosted = [], files, pinned }) => {
     paths: new Map(hosted.map((path) => [path, { at: height }])),      // path → that height, its genesis, and since when it held the path
     launched: new Map(),                                               // genesis → the height the node first weighed it at
     dropped: new Set(),                                                // geneses a chain was dropped for, once each
-    refused: new Map(),                                                // genesis → why no node could start it
+    refused: new Map(),                                                // lease → what was last said of its contents, to say it once
   };
 };
 
 /**
  * One pass over `m` (`leaseMarket`) for the host `self`. It keeps each
- * leased genesis, lists through `list(paths)` the leased chains and those
+ * leased genesis that is one for its path, within what its lease says the
+ * chain needs, lists through `list(paths)` the leased chains and those
  * whose lease went less than SETTLED blocks ago, and launches each genesis.
  *
  * `running(path)` gives the genesis the node runs there. When that is not
@@ -64,15 +64,20 @@ export async function leasePass({ sdk, m, self, rpc, list, running, state, log =
   const { kept, live, paths, launched, dropped, refused, files, pinned } = state;
   const mine = m.leases.filter((l) => l.host === self), run = [], writes = [];
   for (const l of mine.filter((x) => x.live)) {
-    if (!kept.has(l.genesis) && !refused.has(l.genesis)) {
-      const value = await m.genesis(self, l.genesis);
-      // Its size was the buyer's to check at the terms it paid; what no node could start is not hosted.
-      const why = value === undefined ? undefined : genesisProblem(sdk, { value, path: l.path, terms: ANY_SIZE, cid: l.genesis });
-      if (why) { refused.set(l.genesis, why); log(`cannot host ${l.path}, leased to market block ${l.until}: ${why}`); }
-      else if (value !== undefined) { files.save(l.genesis, value); kept.set(l.genesis, value); }
-    }
-    if (refused.has(l.genesis)) continue;
     const was = paths.get(l.path);
+    if (was?.genesis !== l.genesis) {
+      // What the buyer left for this path, or the copy kept from before. Each lease is judged by its own: another naming the same genesis says nothing of it.
+      const problem = (value) => genesisProblem(sdk, { value, path: l.path, terms: l, cid: l.genesis });
+      const left = await m.genesis(self, l.path), value = [left, kept.get(l.genesis)].find((v) => v !== undefined && !problem(v));
+      if (value !== undefined) { files.save(l.genesis, value); kept.set(l.genesis, value); }
+      // Running before a restart that lost its copy: kept while it is paid for. Else nothing is hosted until its buyer leaves a good one.
+      else if (left !== undefined || !was || was.genesis !== undefined) {
+        const why = left === undefined ? "its genesis is not on the market" : problem(left);
+        if (refused.get(l.key) !== why) { refused.set(l.key, why); log(`cannot host ${l.path}, leased to market block ${l.until}: ${why}`); }
+        continue;
+      }
+    }
+    refused.delete(l.key);
     paths.set(l.path, { at: m.height, genesis: l.genesis, since: was?.genesis === l.genesis ? was.since : m.height });
     live.set(l.genesis, m.height);
     run.push(l);
@@ -112,10 +117,11 @@ export async function leasePass({ sdk, m, self, rpc, list, running, state, log =
   }
 
   for (const l of mine) if (l.until <= m.height) writes.push(removeLease(l));
-  for (const cid of await m.left(self)) {
-    const leased = run.some((l) => l.genesis === cid);
-    if (leased && !(launched.has(cid) && m.height >= launched.get(cid) + SETTLED)) continue;
-    writes.push({ key: genesisKey(self, cid), oldValue: await m.genesis(self, cid) });
+  for (const path of await m.left(self)) {
+    // A live lease's stays until its chain has run a while: its buyer may still replace a bad one.
+    const lease = mine.find((l) => l.live && l.path === path);
+    if (lease && !(launched.has(lease.genesis) && m.height >= launched.get(lease.genesis) + SETTLED)) continue;
+    writes.push({ key: genesisKey(self, path), oldValue: await m.genesis(self, path) });
   }
   let bytes = 0;
   return writes.filter((w, i) => (bytes += w.key.length + w.oldValue.length) <= CLEAR_BYTES || i === 0);

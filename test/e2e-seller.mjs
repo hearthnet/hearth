@@ -5,7 +5,7 @@
 // takes new chains again; `hearth stop` closes the offer, and the seller exits
 // once what is paid has ended.
 //
-//   LATTICE=<dir>/lattice SPONSOR=<lattice-sponsor> node test/e2e-seller.mjs     (lattice-node and lattice-miner beside lattice)
+//   LATTICE=<dir>/lattice SPONSOR=<lattice-sponsor> node test/e2e-seller.mjs     (lattice-node and its miner beside it)
 //
 // Another miner runs only to bring up Nexus/testnet and the market's genesis.
 import assert from "node:assert/strict";
@@ -71,7 +71,7 @@ try {
   const log = openSync(join(root, "node.log"), "a");
   spawn(LATTICE, ["up", "--root", root], { stdio: ["ignore", log, log], detached: true }).unref();
   await until("the node", async () => existsSync(join(root, "chains/Nexus/.cookie")), 120);
-  const miner0 = spawn(join(dirname(LATTICE), "lattice-miner"), ["run", "--node", `http://127.0.0.1:${ports.rpc}`, "--cookie-file", join(root, "chains/Nexus/.cookie"), "--config", join(root, "miner.json")], { stdio: ["ignore", log, log] });
+  const miner0 = spawn(LATTICE, ["mine", "run", "--root", root], { stdio: ["ignore", log, log] });
   keeper = { stop: () => miner0.kill("SIGTERM") };
   say("root", root);
   await until("the market's genesis", async () => (await balance(MARKET, bank.address)) > 0n);
@@ -128,7 +128,7 @@ try {
   const send = async (w) => submit(sdk, node, recordsBody({ signer: bank.address, nonce: (await r.account(MARKET, bank.address)).nonce, chainPath: MARKET.split("/"), actions: w.actions, payments: w.payments, fee: 1n }), bank.privateKey);
   const lease = async (path, periods) => {
     const { cid, value } = mintGenesis(buildChildGenesis, { spec, path, premineTo: bank.address, parentStateCID: (await r.tip("Nexus/testnet")).block.postStateCID });
-    const m = await read(), w = startLease(sdk, { m, host: host.address, terms: m.offers.get(host.address), path, value, buyer: bank.address, periods });
+    const m = await read(), w = await startLease(sdk, { m, host: host.address, terms: m.offers.get(host.address), path, value, buyer: bank.address, periods });
     await send(w); return { cid, ...w };
   };
   const at = async (path) => (await read()).leases.find((l) => l.path === path), hosted = (path) => (fragment() ?? []).includes(path);

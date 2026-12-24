@@ -50,7 +50,7 @@ function makeNode(label, base) {
   n.down = async () => { const p = n.process, gone = new Promise((r) => p.once("exit", r)); p.kill("SIGTERM"); await gone; };
   n.mine = (recipients) => { writeFileSync(join(root, "miner.json"), JSON.stringify({ worker: "cpu", workers: 1, batchSize: 100000, recipients }));
     const out = openSync(join(root, "mine.log"), "a");
-    n.miner = spawn(join(dirname(LATTICE), "lattice-miner"), ["run", "--node", `http://127.0.0.1:${base + 1}`, "--cookie-file", join(root, "chains/Nexus/.cookie"), "--config", join(root, "miner.json")], { stdio: ["ignore", out, out] });
+    n.miner = spawn(LATTICE, ["mine", "run", "--root", root], { stdio: ["ignore", out, out] });
   };
   n.peers = async () => Number(/^lattice_overlay_peers(?:\{[^}]*\})? (\d+)/m.exec(await (await authedFetch(cookie)(`http://127.0.0.1:${base + 1}/metrics`)).text())?.[1]);
   n.r = reader(sdk, n.url);
@@ -68,7 +68,7 @@ const refused = async (promise) => { try { await promise; } catch (e) { return e
 const leaseAt = (m, path) => m.leases.find((l) => l.path === path);
 const spec = chainSpec({ maxBlockSize: 100000, targetBlockTime: 5000, maxStateGrowth: 100000, maxNumberOfTransactionsPerBlock: 100, premineCoin: 1000 });
 const mint = async (n, path, buyer, s = spec) => mintGenesis(buildChildGenesis, { spec: s, path, premineTo: buyer.address, parentStateCID: (await n.r.tip(PARENT)).block.postStateCID });
-const order = async (n, buyer, path, periods = 1n) => { const g = await mint(n, path, buyer), m = await n.market(); return { ...g, ...startLease(sdk, { m, host: host.address, terms: m.offers.get(host.address), path, value: g.value, buyer: buyer.address, periods }) }; };
+const order = async (n, buyer, path, periods = 1n) => { const g = await mint(n, path, buyer), m = await n.market(); return { ...g, ...await startLease(sdk, { m, host: host.address, terms: m.offers.get(host.address), path, value: g.value, buyer: buyer.address, periods }) }; };
 
 const A = makeNode("a", 26140), B = makeNode("b", 26240);
 let stopped = false, hosting;
@@ -102,7 +102,7 @@ try {
   await setTerms(terms);
   say("free assert of the offer:", (await refused(send(B, eve, { actions: [{ key: offerKey(host.address), oldValue: terms, newValue: terms }], payments: [] }))).slice(0, 110));
   const big = await mint(A, `${PARENT}/big`, ann, { ...spec, maxStateGrowth: 2000000 }), now = await A.market();
-  assert.throws(() => startLease(sdk, { m: now, host: host.address, terms, path: `${PARENT}/big`, value: big.value, buyer: ann.address }), /storage/);
+  await assert.rejects(startLease(sdk, { m: now, host: host.address, terms, path: `${PARENT}/big`, value: big.value, buyer: ann.address }), /storage/);
   say("a genesis over the host's limits is refused before signing");
 
   // ---- a race for one path, one buyer at each node ----
@@ -136,7 +136,7 @@ try {
   await until("the leased chain making blocks", async () => Number((await health(A, APP)).height) >= 2);
   assert.ok(await balance(A, winner, APP) >= 1000n);
   say(`${APP} runs, its premine paid to its buyer`);
-  await until("the genesis deleted from the market", async () => await (await B.market()).genesis(host.address, lease.genesis) === undefined);
+  await until("the genesis deleted from the market", async () => await (await B.market()).genesis(host.address, APP) === undefined);
   say("the host took the genesis off the market");
 
   // ---- terms, renewals ----

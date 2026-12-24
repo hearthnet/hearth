@@ -31,9 +31,9 @@ export function launchCheck({ m, chosen, payer, path, name = (host) => host }) {
 }
 
 /** The body leasing `path` for `periods` periods at each chosen host, carrying `value`: `{ keys, until, body }`, `until` the earliest end. */
-export function launchBody(sdk, { m, chosen, payer, nonce, path, value, periods, chainPath, fee }) {
+export async function launchBody(sdk, { m, chosen, payer, nonce, path, value, periods, chainPath, fee }) {
   if (new Set(chosen.map((c) => c.host)).size !== chosen.length) throw new Error("each host once");
-  const starts = [...chosen].sort((a, b) => (a.host < b.host ? -1 : 1)).map(({ host, terms }) => ({ key: leaseKey(host, path), ...startLease(sdk, { m, host, terms, path, value, buyer: payer, periods }) }));
+  const starts = await Promise.all([...chosen].sort((a, b) => (a.host < b.host ? -1 : 1)).map(async ({ host, terms }) => ({ key: leaseKey(host, path), ...await startLease(sdk, { m, host, terms, path, value, buyer: payer, periods }) })));
   return {
     keys: starts.map((s) => s.key),
     until: starts.reduce((lo, s) => (s.until < lo ? s.until : lo), starts[0].until),
@@ -51,7 +51,7 @@ export async function launchAttempt(sdk, { reader, market, chosen, payer, path, 
   const { nonce } = await reader.account(market, payer);
   const m = await read(sdk, reader, market);
   launchCheck({ m, chosen, payer, path, name });
-  return { ...launchBody(sdk, { m, chosen, payer, nonce, path, value, periods, chainPath: market.split("/"), fee: await fee() }), height: m.height };
+  return { ...await launchBody(sdk, { m, chosen, payer, nonce, path, value, periods, chainPath: market.split("/"), fee: await fee() }), height: m.height };
 }
 
 /** Market blocks a payment may take to land before this page says it has not. */

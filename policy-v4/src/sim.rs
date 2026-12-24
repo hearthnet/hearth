@@ -50,7 +50,7 @@ impl Chain {
 const RATE: u64 = 700; const PRICE: i64 = 50; const PERIOD: u64 = 100;
 const APP: &str = "Nexus/testnet/app";
 fn terms(sells: &str) -> S { format!("price {PRICE}\nperiod {PERIOD}\nthroughput 9\nstorage 9\nhashrate {RATE}\nsells {sells}\nunder Nexus\nunder Nexus/testnet") }
-fn lv(g: usize, until: u64, b: usize) -> S { format!("{} {until} {} {RATE}", who(g), who(b)) }
+fn lv(g: usize, until: u64, b: usize) -> S { format!("{} {until} {} {RATE} 9 9", who(g), who(b)) }
 fn lk(h: usize, path: &str) -> S { format!("lease/{}/{path}", who(h)) }
 /// Buyer `b` writes the lease at host 0 and pays `pay`.
 fn buy(c: &Chain, b: usize, path: &str, value: S, pay: i64) -> Tx {
@@ -127,20 +127,76 @@ const G: usize = 20; const R: usize = 21;
     for p in ["Nexus/testnet", "Nexus/testnet/market", "Nexus", "Nexus/testnet/", "Nexus/testnet/a/b", "Nexus/other/a"] { let t = buy(&c, 1, p, lv(G, c.height + 1 + PERIOD, 1), 50); assert_eq!(c.one(&t), Err("policy"), "{p}"); }
     let t = buy(&c, 1, "Nexus/testnet/marketplace", lv(G, c.height + 1 + PERIOD, 1), 50); assert_eq!(c.one(&t), Ok(()));
 }
+fn gk(path: &str) -> S { format!("genesis/{}/{path}", who(0)) }
+/// `t`, then the genesis `value` at `path`.
+fn carry(c: &Chain, mut t: Tx, path: &str, value: &str) -> Tx { let k = gk(path); t.actions.push((k.clone(), c.state.get(&k).cloned(), Some(value.into()))); t }
 #[test] fn genesis_contents() {
-    let mut c = market(); let g = format!("genesis/{}/{}", who(0), who(G));
-    let mut t = buy(&c, 1, APP, lv(G, 111, 1), 50); t.actions.push((g.clone(), None, Some("bytes".into()))); c.one(&t).unwrap();
-    let mut spam = Tx { signers: vec![who(1)], actions: vec![(format!("genesis/{}/{}", who(0), who(R)), None, Some("x".into()))], coin: vec![(who(1), -1)] };
-    assert_eq!(c.one(&spam), Err("policy"), "not without a lease");
-    let mut t = buy(&c, 1, APP, lv(G, 211, 1), 50); t.actions.push(spam.actions[0].clone()); assert_eq!(c.one(&t), Err("policy"), "not with a renewal");
-    spam.actions = vec![(g.clone(), Some("bytes".into()), None)]; assert_eq!(c.one(&spam), Err("policy"), "only the host removes it");
-    spam.signers = vec![who(0)]; spam.coin = vec![(who(0), -1)]; assert_eq!(c.one(&spam), Ok(()));
+    let mut c = market(); let t = carry(&c, buy(&c, 1, APP, lv(G, 111, 1), 50), APP, "garbage"); c.one(&t).unwrap();
+    let alone = |c: &Chain, by, v: Option<&str>| Tx { signers: vec![who(by)], actions: vec![(gk(APP), c.state.get(&gk(APP)).cloned(), v.map(Into::into))], coin: vec![(who(by), -1)] };
+    let t = alone(&c, 1, Some("x")); assert_eq!(c.one(&t), Err("policy"), "not without a lease");
+    let t = carry(&c, buy(&c, 2, "Nexus/b", lv(G, c.height + 101, 2), 50), APP, "x"); assert_eq!(c.one(&t), Err("policy"), "nor beside another path's, whatever genesis it names");
+    let t = carry(&c, buy(&c, 2, APP, lv(G, 211, 1), 50), APP, "x"); assert_eq!(c.one(&t), Err("policy"), "nor by a stranger who renews");
+    let t = carry(&c, buy(&c, 1, APP, lv(G, 211, 1), 50), APP, "the genesis"); assert_eq!(c.one(&t), Ok(()), "its buyer sends it again");
+    let mut t = carry(&c, buy(&c, 1, APP, lv(G, 311, 1), 50), APP, "x"); t.actions.swap(1, 2); assert_eq!(c.one(&t), Err("policy"), "only right after its lease");
+    let t = alone(&c, 1, None); assert_eq!(c.one(&t), Err("policy"), "only the host removes it");
+    let t = alone(&c, 0, None); assert_eq!(c.one(&t), Ok(()));
+    let t = carry(&c, buy(&c, 1, APP, lv(G, 311, 1), 50), APP, "again"); assert_eq!(c.one(&t), Ok(())); c.skip_to(400);
+    let t = carry(&c, buy(&c, 2, APP, lv(R, 500, 2), 50), APP, "bob's"); assert_eq!(c.one(&t), Ok(()), "one left behind does not stop the next buyer");
+}
+#[test] fn a_buyer_may_change_or_leave_its_own_live_lease() {
+    let mut c = market(); let t = buy(&c, 1, APP, lv(G, 1011, 1), 500); c.one(&t).unwrap();
+    let signed = |c: &Chain, by: Vec<usize>, v: Option<S>, pay: i64| { let mut t = buy(c, by[0], APP, v.clone().unwrap_or_default(), pay); t.signers = by.iter().map(|&b| who(b)).collect(); if v.is_none() { t.actions = vec![(lk(0, APP), c.state.get(&lk(0, APP)).cloned(), None)]; t.coin.truncate(1); } t };
+    let h = c.height + 1;
+    for (by, v, pay, want, note) in [
+        (vec![2], Some(lv(R, h + 100, 2)), 50, Err("policy"), "a stranger does not take it"), (vec![0], Some(lv(R, h + 100, 0)), 50, Err("policy"), "nor the host"),
+        (vec![2], Some(lv(G, h + 100, 2)), 50, Err("policy"), "nor the same genesis for another buyer"), (vec![0], None, 0, Err("policy"), "nor does the host remove it"),
+        (vec![1], Some(lv(R, h + 100, 1)), 50, Ok(()), "another genesis, paid from now"), (vec![1], Some(lv(R, h + 1000, 1)), 450, Err("policy"), "the time left does not carry over"),
+        (vec![1], Some(lv(G, h + 100, 2)), 50, Err("policy"), "the new buyer signs too"), (vec![1, 2], Some(lv(G, h + 100, 2)), 50, Ok(()), "handed to another"),
+        (vec![1], None, 0, Ok(()), "left")] { let mut d = c.clone(); let t = signed(&d, by, v, pay); assert_eq!(d.one(&t), want, "{note}"); }
+}
+#[test] fn a_lease_says_what_its_chain_needs() {
+    let mut c = market(); let v = |until: u64, size: &str| format!("{} {until} {} {size}", who(G), who(1));
+    for (size, want) in [("700 9 9", Ok(())), ("0 0 0", Ok(())), ("701 9 9", Err("policy")), ("700 10 9", Err("policy")), ("700 9 10", Err("policy")), ("700 9", Err("policy")), ("700 9 9 9", Err("policy")), ("700 09 9", Err("policy"))] { let mut d = c.clone(); let t = buy(&d, 1, APP, v(111, size), 50); assert_eq!(d.one(&t), want, "{size}"); }
+    let t = buy(&c, 1, APP, v(111, "700 5 5"), 50); c.one(&t).unwrap();
+    for size in ["700 6 5", "700 5 4"] { let t = buy(&c, 1, APP, v(211, size), 50); assert_eq!(c.clone().one(&t), Err("policy"), "fixed while it runs"); }
+    let t = set_offer(&c, Some(terms("new").replace("storage 9", "storage 5").replace("throughput 9", "throughput 5"))); c.one(&t).unwrap();
+    let t = buy(&c, 1, APP, v(211, "700 5 5"), 50); assert_eq!(c.clone().one(&t), Ok(()), "smaller limits that still take it");
+    let t = set_offer(&c, Some(terms("new").replace("storage 9", "storage 4"))); c.one(&t).unwrap();
+    let t = buy(&c, 1, APP, v(211, "700 5 5"), 50); assert_eq!(c.one(&t), Err("policy"), "and ones that do not");
+}
+#[test] fn names_a_node_can_host() {
+    let c = market(); let long = "a".repeat(64);
+    for (name, ok) in [("app-1_B.x", true), (&long[..], true), (&format!("{long}a")[..], false), (".", false), ("..", false), (".app", false), ("a b", false), ("a%2Fb", false), ("a\nb", false), ("\u{e9}", false), ("a\"", false)] {
+        let t = buy(&c, 1, &format!("Nexus/{name}"), lv(G, 111, 1), 50); assert_eq!(c.clone().one(&t).is_ok(), ok, "{name:?}");
+    }
+}
+#[test] fn one_order_and_no_offer_left_unpaid() {
+    let mut c = market(); let mut t = buy(&c, 1, APP, lv(G, 111, 1), 50); t.actions.swap(0, 1); assert_eq!(c.one(&t), Err("policy"), "the offer first");
+    let mut t = buy(&c, 1, APP, lv(G, 112, 1), 50); let again = t.actions[0].clone(); t.actions.push(again); assert_eq!(c.one(&t), Err("policy"), "asserted again, unpaid");
+    let t = set_offer(&c, Some(format!("{}{}", terms("new"), "/x".repeat(1000)))); assert_eq!(c.one(&t), Err("policy"), "an offer too long to read for every lease");
+}
+#[test] fn only_the_host_writes_its_offer_and_only_a_readable_one() {
+    let c = market(); let set = |by: usize, new: Option<S>| { let mut t = set_offer(&c, new); t.signers = vec![who(by)]; t.coin = vec![(who(by), -1)]; t };
+    for new in [Some(terms("new").replace("price 50", "price 1")), None] { assert_eq!(c.clone().one(&set(1, new.clone())), Err("policy"), "a stranger"); assert_eq!(c.clone().one(&set(0, new)), Ok(())); }
+    for (a, b) in [("price 50", "price 0"), ("price 50", "price 050"), ("period 100", "period 0"), ("sells new", "sells all"), ("under Nexus\nunder Nexus/testnet", "under Nexus/testnet\nunder Nexus"), ("under Nexus\nunder Nexus/testnet", "under Nexus\nunder Nexus"),
+        ("under Nexus\n", "under \n"), ("under Nexus\n", "under Nexus//a\n"), ("storage 9\n", ""), ("under Nexus/testnet", "under Nexus/testnet\n")] { assert!(terms("new").contains(a)); assert_eq!(c.clone().one(&set(0, Some(terms("new").replace(a, b)))), Err("policy"), "{b:?}"); }
+}
+#[test] fn each_host_is_leased_on_its_own_offer_and_none_is_asserted_for_nothing() {
+    let mut c = market(); let (k, cheap) = (format!("offer/{}", who(5)), terms("new").replace("price 50", "price 1"));
+    c.one(&Tx { signers: vec![who(5)], actions: vec![(k.clone(), None, Some(cheap.clone()))], coin: vec![(who(5), -1)] }).unwrap();
+    let h = c.height + 1; let other = (k.clone(), Some(cheap.clone()), Some(cheap.clone())); let both = (lk(5, APP), None, Some(lv(G, h + 100, 1)));
+    let mut t = buy(&c, 1, APP, lv(G, h + 100, 1), 50); t.actions[0] = other.clone(); t.coin = vec![(who(1), -2), (who(0), 1)]; assert_eq!(c.clone().one(&t), Err("policy"), "host 0 at host 5's price");
+    let mut t = buy(&c, 1, APP, lv(G, h + 100, 1), 50); t.actions.insert(0, other.clone()); assert_eq!(c.clone().one(&t), Err("policy"), "host 5's offer held off its edits, unpaid");
+    let mut t = buy(&c, 1, APP, lv(G, h + 100, 1), 50); t.actions.push(other.clone()); assert_eq!(c.clone().one(&t), Err("policy"), "nor after a paid one");
+    t.actions.push(both); t.coin = vec![(who(1), -52), (who(0), 50), (who(5), 1)]; assert_eq!(c.clone().one(&t), Ok(()), "both paid");
+    let mut late = t.clone(); late.actions.insert(3, (gk(APP), None, Some("x".into()))); assert_eq!(c.clone().one(&late), Err("policy"), "nor after another offer");
+    t.actions.push((gk(APP), None, Some("x".into()))); assert_eq!(c.clone().one(&t), Err("policy"), "a genesis right after its own lease only");
 }
 #[test] fn two_leases_one_payment() {
     let mut c = market(); let two = |c: &Chain, pay| { let mut t = buy(c, 1, APP, lv(G, c.height + 1 + PERIOD, 1), pay); t.actions.push((lk(0, "Nexus/b"), None, Some(lv(R, c.height + 1 + PERIOD, 1)))); t };
     let t = two(&c, 50); assert_eq!(c.one(&t), Err("policy")); let t = two(&c, 100); assert_eq!(c.one(&t), Ok(()));
 }
-#[test] fn overflow() { let mut c = market(); for u in ["18446744073709551615", "18446744073709551616", "0111"] { let t = buy(&c, 1, APP, format!("{} {u} {} {RATE}", who(G), who(1)), 50); assert_eq!(c.one(&t), Err("policy")); } }
+#[test] fn overflow() { let mut c = market(); for u in ["18446744073709551615", "18446744073709551616", "0111"] { let t = buy(&c, 1, APP, format!("{} {u} {} {RATE} 9 9", who(G), who(1)), 50); assert_eq!(c.one(&t), Err("policy")); } }
 #[test] fn a_host_can_lease_to_itself_for_the_fee() { let mut c = market(); let mut t = buy(&c, 0, APP, lv(G, 111, 0), 50); assert_eq!(c.clone().one(&t), Err("policy"), "debit listed first"); t.coin.reverse(); assert_eq!(c.one(&t), Ok(()), "credit listed first"); assert_eq!(c.coin[&who(0)], 1_000_000 - 2); }
 #[test] fn griefing_by_renewal_pays_for_the_victim() {
     let mut c = market(); let t = buy(&c, 1, APP, lv(G, 111, 1), 50); c.one(&t).unwrap(); let mine = buy(&c, 1, APP, lv(G, 211, 1), 50); let grief = buy(&c, 2, APP, lv(G, 112, 1), 50);
@@ -161,7 +217,7 @@ const G: usize = 20; const R: usize = 21;
             let n = 1 + r(3); let base = if r(2) == 0 { h } else { ou.max(h) }; let until = (base + n * PERIOD + r(3)).saturating_sub(r(4));
             let mut t = match r(12) { 0 => set_offer(&c, match r(4) { 0 => None, 1 => Some(terms("renewals")), _ => Some(terms("new")) }),
                 1 => { let mut t = drop_lease(&c, b); t.actions[0] = (lk(0, path), old.clone(), None); t }
-                _ => { let mut v = lv(G + r(3) as usize, until, b); if r(2) == 0 { if let Some(o) = &old { let p: Vec<_> = o.split(' ').collect(); v = format!("{} {until} {} {RATE}", p[0], p[2]); } } buy(&c, b, path, v, n as i64 * PRICE - (r(5) == 0) as i64) } };
+                _ => { let mut v = lv(G + r(3) as usize, until, b); if r(2) == 0 { if let Some(o) = &old { let p: Vec<_> = o.split(' ').collect(); v = format!("{} {until} {} {RATE} 9 9", p[0], p[2]); } } buy(&c, b, path, v, n as i64 * PRICE - (r(5) == 0) as i64) } };
             if r(15) == 0 { t.signers = vec![who(1 + r(5) as usize)]; } if r(30) == 0 && t.actions.len() > 1 { t.actions.remove(0); }
             batch.push(t);
         }
@@ -174,9 +230,9 @@ const G: usize = 20; const R: usize = 21;
                 let p = |v: &S| { let p: Vec<_> = v.split(' ').collect(); (p[0].to_string(), p[1].parse::<u64>().unwrap(), p[2].to_string()) };
                 let (old, new) = (old.as_ref().map(p), new.as_ref().map(p));
                 assert!(!k.ends_with("/testnet"), "an ancestor was sold");
-                if let Some((g, u, b)) = &old { if h < *u { let n = new.as_ref().expect("a live lease was removed"); assert!(n.0 == *g && n.2 == *b && n.1 > *u, "a live lease was taken or cut short"); } }
+                if let Some((g, u, b)) = &old { if h < *u && !t.signers.contains(b) { let n = new.as_ref().expect("a live lease was removed"); assert!(n.0 == *g && n.2 == *b && n.1 > *u, "a live lease was taken or cut short"); } }
                 let Some(n) = new else { drops += 1; continue; };
-                let from = match &old { Some(o) if o.0 == n.0 => { renews += 1; o.1.max(h) } Some(_) => { takes += 1; h } None => { starts += 1; h } };
+                let from = match &old { Some(o) if o.0 == n.0 && o.2 == n.2 => { renews += 1; o.1.max(h) } Some(_) => { takes += 1; h } None => { starts += 1; h } };
                 let blocks = n.1.saturating_sub(from); let mut k = 0; while k * PERIOD < blocks { k += 1; } owed += k as i64 * PRICE;
             }
         }
@@ -189,16 +245,16 @@ const G: usize = 20; const R: usize = 21;
     let mut c = market(); let t = buy(&c, 1, APP, lv(G, 5, 1), 0); assert_eq!(c.one(&t), Err("policy"));
     let t = buy(&c, 1, APP, lv(G, 5, 1), 50); assert_eq!(c.one(&t), Ok(()), "a period's price buys nothing: the buyer's loss");
 }
-#[test] fn the_promised_hashrate_is_the_offers_and_only_the_buyer_takes_less() {
-    let at = |c: &Chain, b, until, rate: u64, buyer| { let v = format!("{} {until} {} {rate}", who(G), who(buyer)); buy(c, b, APP, v, 50) };
-    let mut c = market();
-    for wrong in [699, 701] { let t = at(&c, 1, 111, wrong, 1); assert_eq!(c.one(&t), Err("policy"), "the offer promises 700"); c.height -= 1; }
-    let t = at(&c, 1, 111, 700, 1); c.one(&t).unwrap();
+#[test] fn a_higher_rate_is_paid_for_and_only_the_buyer_takes_less() {
+    let at = |c: &Chain, b, until, rate: u64, pay| { let v = format!("{} {until} {} {rate} 9 9", who(G), who(1)); buy(c, b, APP, v, pay) };
+    let mut c = market(); let t = at(&c, 1, 1011, 700, 500); c.one(&t).unwrap();
     let rate = |c: &mut Chain, r| { let t = set_offer(c, Some(terms("new").replace("hashrate 700", &format!("hashrate {r}")))); c.one(&t).unwrap(); };
-    rate(&mut c, 900); let t = at(&c, 3, 211, 900, 1); assert_eq!(c.one(&t), Ok(()), "a stranger renews at a higher one");
-    rate(&mut c, 100);
-    assert!(c.state[&lk(0, APP)].ends_with(" 900"), "a lower offer leaves what was promised");
-    let t = at(&c, 3, 311, 100, 1); assert_eq!(c.one(&t), Err("policy"), "but not at a lower one");
-    let t = at(&c, 3, 311, 900, 1); assert_eq!(c.one(&t), Err("policy"), "nor at one the host no longer offers");
-    let t = at(&c, 1, 311, 100, 1); assert_eq!(c.one(&t), Ok(()), "its buyer may");
+    rate(&mut c, 900);
+    let t = at(&c, 3, 1012, 900, 50); assert_eq!(c.clone().one(&t), Err("policy"), "not on ten periods for one period's price");
+    let h = c.height + 1; let t = at(&c, 3, 1012, 900, ((1012 - h).div_ceil(PERIOD) * 50) as i64); assert_eq!(c.clone().one(&t), Ok(()), "a stranger may, paying for all of them");
+    let t = at(&c, 3, 1111, 700, 50); assert_eq!(c.one(&t), Ok(()), "or renews at the rate it had");
+    rate(&mut c, 100); assert!(c.state[&lk(0, APP)].contains(" 700 "), "a lower offer leaves what was promised");
+    let t = at(&c, 3, 1211, 100, 50); assert_eq!(c.clone().one(&t), Err("policy"), "a stranger does not lower it");
+    let t = at(&c, 3, 1211, 700, 50); assert_eq!(c.clone().one(&t), Err("policy"), "nor buys what the host no longer offers");
+    let t = at(&c, 1, 1211, 100, 50); assert_eq!(c.one(&t), Ok(()), "its buyer may");
 }

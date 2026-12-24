@@ -345,14 +345,24 @@ judge. The policy (`policy-v4/src/lib.rs`):
 | Key | Written by | Value |
 |---|---|---|
 | `offer/<host>` | the host. Others may only assert it, beside a lease that pays the host | the lines above |
-| `lease/<host>/<path>` | started by its buyer where there is none or the last has ended; renewed by anyone (the same genesis and buyer, a later end); removed by anyone once ended | `<genesis CID> <until> <buyer> <hashrate>`: the offer's hash rate; only the buyer renews at a lower one |
-| `genesis/<host>/<genesis CID>` | the buyer, beside the lease that names it; deleted by the host | the genesis as the buyer minted it |
+| `lease/<host>/<path>` | started by its buyer where there is none, the last has ended, or the last one's buyer signs it away; renewed by anyone (the same genesis, buyer and needs, a later end); removed by its buyer, or by anyone once ended | `<genesis CID> <until> <buyer> <hashrate> <throughput> <storage>`: the hash rate promised, and what the chain needs, none above the offer's |
+| `genesis/<host>/<path>` | the lease's buyer, right after a write of that lease, replacing what is there; deleted by the host | the genesis as the buyer minted it |
 
 A start pays the offer's price for each period, whole ones and at least
 one, from its block to `until`; a renewal, from the lease's end. Two buyers
 of one path write one key, so the second never lands and pays nothing.
-Landing late buys less time for the same coin. The policy does not read the
-genesis: `startLease` checks it, and the host's limits, before the buyer signs.
+Landing late buys less time for the same coin: past the lease's end, none.
+A renewal at a higher hash rate pays for it from now on, over all the time
+left; only the buyer takes a lower one. A buyer who replaces its own live
+lease pays from now, and the time left is not carried over.
+
+The policy does not read the genesis: `startLease` checks it, and the host's
+limits, before the buyer signs, and the host runs only a genesis that is one
+for that path and needs no more than its lease says. A leased chain's name is
+up to 64 letters, digits, `-`, `_` and `.` (not first), an offer up to 2,048
+bytes, and in a transaction an offer comes before its leases and a genesis
+right after its lease: so one pass checks any transaction (0.25 s for the
+worst 1 MB found, under the engine Lattice runs).
 
 The market records only what each seller is paid to run. Which genesis
 holds a path is the chains' to decide (its work), not the market's: a lease

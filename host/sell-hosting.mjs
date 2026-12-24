@@ -250,7 +250,7 @@ function startSponsor() {
   mkdirSync(sponsorDir, { recursive: true });
   sponsor = supervise({ bin: sponsorBin, log, args: sponsorArgs({ node: rpcURL(), cookieFile: join(root, "chains/Nexus/.cookie"), key: sponsorKey,
     port: args["sponsor-port"], publicURL: sponsorURL, market: marketPath, storageRate: args["storage-rate"], storageFile: join(sponsorDir, "storage.json"),
-    storageBudget, payTo: self, loopback: args["sponsor-loopback"] }) });
+    storageBudget, payTo: sponsorAddress, loopback: args["sponsor-loopback"] }) });
   log(`sponsor on ${sponsorURL && args["sponsor-loopback"] ? `127.0.0.1:${args["sponsor-port"]}, public at ${sponsorURL} through the proxy beside it` : sponsorURL ? `every interface, port ${args["sponsor-port"]}, public at ${sponsorURL}` : `127.0.0.1:${args["sponsor-port"]} only (no --sponsor-url)`}`);
 }
 
