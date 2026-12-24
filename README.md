@@ -140,8 +140,8 @@ for a sync, and says `market not synced (height X of Y)` instead.
 level to the sponsor's key, searches it, and submits each hit. One hash
 makes a block on every carried chain whose target it clears, so each chain
 gets all of the seller's hash rate, and its difficulty settles where that
-rate makes its blocks on time. It looks for no block easier than a quarter
-of a second of its hashing, so a chain with next to no difficulty costs the
+rate makes its blocks on time. It looks for no block easier than a
+twentieth of a second of its hashing, so a chain with next to no difficulty costs the
 others little. It logs the hash rate it measures each
 minute.
 

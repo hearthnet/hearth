@@ -62,8 +62,11 @@ const SHORT = 1n << 16n;
  * no difficulty (a new one, or one made for blocks every few milliseconds)
  * would take the machine from the others. So no hit is looked for that
  * comes more often: `minimumWork`, the work this machine does meanwhile.
+ * Measured on one machine with lattice-node 7.0.1 and a new chain: 1.99 MH/s
+ * at 2000, 1.85 at 50, 1.33 with no limit; and the lower, the sooner a new
+ * chain climbs to its difficulty.
  */
-const HIT_EVERY = 250;
+const HIT_EVERY = 50;
 
 /** The chain paths from Nexus down to each of `paths`, parents first. */
 const withAncestors = (paths) => [...new Set(paths.flatMap((p) => p.split("/").map((_, i, s) => s.slice(0, i + 1).join("/"))))];
