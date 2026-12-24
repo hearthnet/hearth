@@ -12,12 +12,15 @@ export const STATES = {
   unread: { label: "Could not be read", pill: "" },
 };
 
+/** The label and pill of a checked chain: a promise kept by blocks whose work was not proven is its node's word. */
+export const labelOf = ({ state, proven }) => (state !== "kept" ? STATES[state] : proven ? { label: "Promise kept, proven", pill: "ok" } : { label: "Promise kept, by its node's word", pill: "" });
+
 /** Whether a chain in `state` counts against its host. */
 export const failed = (state) => state === "short" || state === "unserved";
 
 /**
  * One line for a host running `total` chains, of which `checks` (`[{ state,
- * started }]`, `started` ms) were read: `{ text, bad }`. Only chains old
+ * started, proven }]`, `started` ms) were read: `{ text, bad }`. Only chains old
  * enough to tell count for it or against it.
  */
 export function recordOf(checks, total, now = Date.now()) {
@@ -31,6 +34,7 @@ export function recordOf(checks, total, now = Date.now()) {
     text: `${kept.length} of ${chains(told.length)} ${told.length === 1 ? "has" : "have"} the hash rate promised`
       + (checks.length > told.length ? `, ${checks.length - told.length} more can't be told yet` : "")
       + (checks.length < total ? ` (${checks.length} of ${total} checked)` : "")
+      + (!kept.length ? "" : kept.every((c) => c.proven) ? ", proven by their blocks' work" : ", by their nodes' word")
       + (kept.length ? `, the oldest ${days < 1 ? "under a day" : days === 1 ? "1 day" : `${days} days`} old` : ""),
     bad: kept.length < told.length,
   };

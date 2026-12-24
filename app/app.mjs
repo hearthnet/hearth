@@ -20,7 +20,7 @@ import { snippet } from "./snippet.mjs";
 import { uniqueNodes, nodesNow, chooseAnchor, disagreeMessage, blocksTime, CHECKPOINT_AFTER, WALK } from "./anchor.mjs";
 import { MOST_READ, launchAttempt, launchCheck, offersFor, renewalStanding, standing } from "./launch.mjs";
 import { DISMISSED, confirmSale, runPurchase as purchase } from "./purchase.mjs";
-import { STATES, recordOf } from "./record.mjs";
+import { labelOf, recordOf } from "./record.mjs";
 import { patientFetch } from "./patient.mjs";
 import { chainSpec, genesisRefused, mintGenesis, BLOCK_REWARD } from "./genesis.mjs";
 import { once } from "./once.mjs";
@@ -233,7 +233,7 @@ const lots = new Map();
 const lot = (key) => { if (!lots.has(key)) lots.set(key, Math.random()); return lots.get(key); };
 const sampleOf = (m, host) => hostedBy(m, host).sort((a, b) => lot(a.key) - lot(b.key)).slice(0, MAX_CHAINS);
 const recordFor = async (m, host) => recordOf(await Promise.all(sampleOf(m, host).map((l) => check(m, l))), hostedBy(m, host).length);
-const statePill = (state) => `<span class="pill ${STATES[state].pill}">${STATES[state].label}</span>`;
+const statePill = (checked) => { const { pill, label } = labelOf(checked); return `<span class="pill ${pill}">${label}</span>`; };
 const ago = (ms) => { const s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 120 ? `${s} s ago` : s < 7200 ? `${Math.round(s / 60)} min ago` : s < 172_800 ? `${Math.round(s / 3600)} hours ago` : `${Math.round(s / 86_400)} days ago`; };
 
 /** The most this page pays for a transaction, whatever its node asks. */
@@ -898,7 +898,7 @@ async function viewHosts(view, _, current) {
   }).join("")}${every.length > hosts.length ? `<p class="small muted">and ${fmt(every.length - hosts.length)} more hosts</p>` : ""}${m.complete ? "" : `<p class="small muted">This market holds more than this page reads, so some hosts and chains are missing here.</p>`}</section>
   <section class="card soft small">
     <details><summary><b>How to read a host's record, and what it can't show</b></summary><div class="stack" style="margin-top:12px">
-    <p>A host promises each chain a hash rate when it is paid, and the promise is written on the market. What the chain got is read from its own blocks: up to a day of them, at most ${MAX_BLOCKS}, each checked against its CID. The node that serves them, often the host's own, could still make them up, and a chain's age is what its first block says: a good record is a sign, not proof. It counts every miner's blocks, because what protects your chain is its hash rate, not whose it is.</p>
+    <p>A host promises each chain a hash rate when it is paid, and the promise is written on the market. What the chain got is read from its own blocks: up to a day of them, at most ${MAX_BLOCKS}, each checked against its CID. “Proven” means every block came with a proof that its work was done, which this page checked: nobody can fake that hash rate for less than it costs. A node older than 7.1.0 gives no proofs; its blocks could be made up, so that record is its word. A chain's age is what its first block says. It counts every miner's blocks, because what protects your chain is its hash rate, not whose it is.</p>
     <p>Nothing makes a host keep its promise: there are no refunds. If your chain gets less than it was promised, don't renew.</p>
     <p>Blocks come at random, so a chain is called below its promise only when it is further below than bad luck explains. A new chain starts at almost no difficulty, and its first blocks prove little work; until its blocks slow to near their intended pace, and for its first day at most, it is warming up.</p>
     <p>Only chains running now can be checked. A host deletes a chain when its paid time ends, so a host that let past buyers down can look like a new one: take a short record as unknown, not as good. A host can also lease chains from itself to look busy.</p>
@@ -914,7 +914,7 @@ async function viewHosts(view, _, current) {
     $("[data-got]", el).textContent = c.rate === undefined ? "—" : formatRate(c.rate);
     $("[data-last]", el).textContent = c.last === undefined ? "—" : ago(c.last);
     $("[data-started]", el).textContent = c.started === undefined ? "—" : ago(c.started);
-    $("[data-state]", el).innerHTML = statePill(c.state);
+    $("[data-state]", el).innerHTML = statePill(c);
   };
   for (const b of view.querySelectorAll("[data-check]")) b.onclick = () => show(m.leases.find((l) => l.key === b.dataset.check));
   // Each host's burns, chain by chain along the market's path, never summed.
@@ -951,7 +951,7 @@ async function viewOrders(view, _, current) {
   <section>${mine.length === 0 ? `<div class="empty">None yet. <a href="#/">Launch an app</a>.</div>` : `<div class="table-scroll"><table><thead><tr><th>App</th><th>Host</th><th></th><th>Paid until</th><th>Hash rate</th></tr></thead><tbody>
     ${mine.map((x) => { const { host, path } = leaseRef(x.key), state = standing(m, x), lease = m.leases.find((l) => l.key === x.key); return `<tr><td><a href="#/order/${encodeURIComponent(x.key)}" class="mono">${esc(path)}</a></td><td class="mono">${esc(hostName(host))}</td><td>${STANDING[state]}</td><td class="small">${state === "paid" ? `in ${duration(lease.until - m.height)}` : ""}</td><td ${state === "paid" ? `data-promise="${esc(x.key)}"` : ""}></td></tr>`; }).join("")}
   </tbody></table></div>`}</section>`;
-  for (const el of view.querySelectorAll("[data-promise]")) check(m, m.leases.find((l) => l.key === el.dataset.promise)).then((c) => { if (current()) el.innerHTML = statePill(c.state); });
+  for (const el of view.querySelectorAll("[data-promise]")) check(m, m.leases.find((l) => l.key === el.dataset.promise)).then((c) => { if (current()) el.innerHTML = statePill(c); });
 }
 
 // Renewals outlive the view that sent them: what is said of each, by lease, and whether it is still in flight.
@@ -1014,11 +1014,11 @@ async function viewOrder(view, key, current) {
   <section class="stack" id="keep"></section>`;
   check(m, lease).then((c) => {
     if (!current()) return;
-    $("[data-state]", view).innerHTML = statePill(c.state);
+    $("[data-state]", view).innerHTML = statePill(c);
     $("[data-got]", view).textContent = c.rate === undefined ? "—" : formatRate(c.rate);
     $("[data-last]", view).textContent = c.last === undefined ? "—" : ago(c.last);
     $("[data-why]", view).textContent = {
-      kept: `Read from its last ${c.blocks} blocks.`, short: `Read from its last ${c.blocks} blocks: less than bad luck explains. Nothing refunds it; if it stays so, don't renew with this host.`,
+      kept: `Read from its last ${c.blocks} blocks${c.proven ? ", whose work this page checked" : "; its node gives no proof of their work"}.`, short: `Read from its last ${c.blocks} blocks: less than bad luck explains. Nothing refunds it; if it stays so, don't renew with this host.`,
       warming: "A new chain starts at almost no difficulty. Its hash rate shows once its blocks slow to near their intended pace.", few: "Too few blocks yet to say whether the promise is kept.",
       starting: "The host has not started it yet.", unserved: "No node that serves this chain could be found. If it stays so, don't renew with this host.", unread: "Its blocks could not be read now.",
     }[c.state];

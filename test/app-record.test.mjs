@@ -6,11 +6,12 @@ import { recordOf } from "../app/record.mjs";
 import { patientFetch } from "../app/patient.mjs";
 
 test("a host's record counts only chains old enough to tell, and says how few that is", () => {
-  const now = 100 * 86_400_000, kept = { state: "kept", started: now - 3 * 86_400_000 }, of = (checks, total = checks.length) => recordOf(checks, total, now);
+  const now = 100 * 86_400_000, kept = { state: "kept", proven: true, started: now - 3 * 86_400_000 }, of = (checks, total = checks.length) => recordOf(checks, total, now);
   assert.deepEqual(of([]), { text: "No chains now: no record to check", bad: false });
   assert.deepEqual(of([{ state: "warming" }, { state: "few" }]), { text: "2 chains, too new or too few blocks to tell", bad: false });
-  assert.deepEqual(of([kept, { state: "warming" }]), { text: "1 of 1 chain has the hash rate promised, 1 more can't be told yet, the oldest 3 days old", bad: false });
-  assert.deepEqual(of([kept, { state: "short" }, { state: "unserved" }], 9), { text: "1 of 3 chains have the hash rate promised (3 of 9 checked), the oldest 3 days old", bad: true });
+  assert.deepEqual(of([kept, { state: "warming" }]), { text: "1 of 1 chain has the hash rate promised, 1 more can't be told yet, proven by their blocks' work, the oldest 3 days old", bad: false });
+  assert.deepEqual(of([kept, { state: "short" }, { state: "unserved" }], 9), { text: "1 of 3 chains have the hash rate promised (3 of 9 checked), proven by their blocks' work, the oldest 3 days old", bad: true });
+  assert.match(of([kept, { ...kept, proven: false }]).text, /^2 of 2 chains have the hash rate promised, by their nodes' word/, "one unproven, and the record is");
   assert.deepEqual(of([{ state: "short" }]), { text: "0 of 1 chain has the hash rate promised", bad: true });
 });
 

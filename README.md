@@ -271,8 +271,10 @@ anyone can check a host before leasing from it. Its record is the chains it
 runs **now**: it deletes a chain when its lease ends, so past failures leave
 nothing to read, and a short record means unknown, not good. The page checks
 up to three of a host's chains, picked at random, and any other when asked,
-as the nodes serving them give their blocks: it cannot check that work was
-done for them, so a good record is a sign, not proof;
+and checks the proof of each block's work, which a node serves from 7.1.0
+(`GET /api/headers`): a record is **proven** when every block it counts was,
+and its node's word otherwise. Proven or not, it can be of chains the host
+leased from itself;
 it does not pick a host for a buyer when it found one of its chains short.
 
 ## Burns
