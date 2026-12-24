@@ -58,6 +58,44 @@ export function reader(sdk, node, { fetchImpl = (...a) => fetch(...a), cache } =
 
   const blockFacts = new Map();  // block hash → what recentBlocks reads of it (a block never changes)
 
+  const proofless = new Set();   // the chains this node gave no headers of
+  /** Keeps what a block says, and whether its work was shown to have been done. */
+  const keep = (hash, b, proven) => {
+    // Bounded: past BLOCK_FACTS entries, the oldest read goes.
+    if (blockFacts.size >= BLOCK_FACTS) blockFacts.delete(blockFacts.keys().next().value);
+    blockFacts.set(hash, { hash, height: b.height, target: b.target, rewardRecipient: b.rewardRecipient, timestamp: Number(b.timestamp), parent: b.parentCID, proven });
+  };
+  const bytesOf = (base64) => Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  /**
+   * Reads `from` and the blocks before it with the proofs of their work
+   * (`GET /api/headers`, lattice-node 7.1.0): each block is checked against
+   * its CID, and its work by a proof whose hash meets its target. Nothing is
+   * kept of an answer that is not those blocks.
+   */
+  async function readHeaders(chainPath, from) {
+    let page;
+    try { page = await api(`/api/headers?from=${from}`, chainPath); } catch (e) {
+      if (e.status === 404 || e.status === 400) { proofless.add(chainPath); return; }
+      throw e;
+    }
+    const path = chainPath.split("/");
+    let expected = from;
+    for (const { hash, block, proofs } of page.headers ?? []) {
+      const bytes = bytesOf(block);
+      if (hash !== expected || sdk.cidV1DagCbor(bytes) !== hash) return;
+      const b = sdk.decodeCanonicalBlock(bytes);
+      const proven = path.length > 1 && (proofs ?? []).some((proof) => {
+        try {
+          const verified = sdk.verifyChildBlockProof(sdk.decodeChildBlockProof(bytesOf(proof)), bytes, path);
+          // `ok` alone says the proof names this block; `work`, that its hash meets the block's target.
+          return verified.ok && verified.evidence.work !== undefined;
+        } catch { return false; }
+      });
+      keep(hash, b, proven);
+      expected = b.parentCID;
+    }
+  }
+
   return {
     node, fetch: fetchImpl, volumes, api, hasChild, tip, block,
 
@@ -115,8 +153,8 @@ export function reader(sdk, node, { fetchImpl = (...a) => fetch(...a), cache } =
      * `chainPath`'s newest blocks back to `since` (ms), at most `max` of
      * them, each `{ hash, height, target, rewardRecipient, timestamp }`: from
      * the tip the node names, each block read by its CID and the next by the
-     * parent it links (a node can serve an old tip, or blocks it made up, for
-     * no work is checked here). It stops after the first block `stop(block)` is true of.
+     * parent it links. The array's `proven` is true when every one came with
+     * a proof that its work was done; else the node may have made them up. It stops after the first block `stop(block)` is true of.
      * `pages` (blocks / 25) is kept for older callers. The array's
      * `complete` is false when it stopped at `max` before reaching `since`
      * (or genesis, or a `stop` block): a capped read, which says nothing of
@@ -125,20 +163,17 @@ export function reader(sdk, node, { fetchImpl = (...a) => fetch(...a), cache } =
     async recentBlocks(chainPath, { since = 0, max = 100, pages, stop = () => false } = {}) {
       const limit = pages === undefined ? max : Math.min(max, pages * 25);
       const out = [];
-      out.complete = true;
+      out.complete = out.proven = true;
       let { hash } = await api("/api/block/latest", chainPath);
       for (;;) {
         if (!hash) break;
         if (out.length >= limit) { out.complete = false; break; }
-        if (!blockFacts.has(hash)) {
-          const b = sdk.decodeCanonicalBlock((await volumes.get(hash)).rootBytes());
-          // Bounded: past BLOCK_FACTS entries, the oldest read goes.
-          if (blockFacts.size >= BLOCK_FACTS) blockFacts.delete(blockFacts.keys().next().value);
-          blockFacts.set(hash, { hash, height: b.height, target: b.target, rewardRecipient: b.rewardRecipient, timestamp: Number(b.timestamp), parent: b.parentCID });
-        }
-        const { parent, ...facts } = blockFacts.get(hash);
+        if (!blockFacts.has(hash) && !proofless.has(chainPath)) await readHeaders(chainPath, hash);
+        if (!blockFacts.has(hash)) keep(hash, sdk.decodeCanonicalBlock((await volumes.get(hash)).rootBytes()), false);
+        const { parent, proven, ...facts } = blockFacts.get(hash);
         if (facts.timestamp <= since) break;
         out.push(facts);
+        out.proven &&= proven;
         if (stop(facts)) break;
         hash = parent;
       }

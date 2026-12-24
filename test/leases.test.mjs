@@ -221,7 +221,7 @@ const got = (blocks, { complete = false, age = 9 * DAY } = {}) => deliveredHashr
 const chain = (n, { end = NOW, every = 1000, work = () => 1000n } = {}) => Array.from({ length: n }, (_, i) => ({ target: targetFor(work(i)), rewardRecipient: i % 2 ? ANN : BOB, timestamp: end - i * every }));
 
 test("what a chain got counts every miner's blocks, up to now", async () => {
-  assert.deepEqual(await got(chain(101)), { rate: 1000n, blocks: 100, last: NOW, started: NOW - 9 * DAY, warming: false }, "a block of 1,000 hashes each second, by two miners");
+  assert.deepEqual(await got(chain(101)), { rate: 1000n, blocks: 100, last: NOW, started: NOW - 9 * DAY, warming: false, proven: false }, "a block of 1,000 hashes each second, by two miners");
   assert.equal((await got(chain(101, { end: NOW - 100_000 }))).rate, 500n, "no block for as long again: half");
   assert.equal((await got(chain(48, { every: 1_800_000 }), { complete: true })).rate, 48_000n * 1000n / BigInt(DAY), "a slow chain, over the whole day");
 });

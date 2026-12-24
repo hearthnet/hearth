@@ -167,10 +167,11 @@ export const ENOUGH_BLOCKS = 30;
 /**
  * What the chain at `path` run from `genesis` got, whoever mined it, over its
  * blocks since `since` (ms; the last day), at most `max` of them: `{ rate,
- * blocks, last, started, warming }`. `rate` is hashes a second up to now, not
+ * blocks, last, started, warming, proven }`. `rate` is hashes a second up to now, not
  * to the newest block, so a chain nobody mines any more falls behind;
  * `blocks` is how many it counts, `last` the newest one's timestamp,
- * `started` its first block's when they were read back to it, else the
+ * `proven` whether every block counted proved its work, so the rate is no
+ * node's word; `started` its first block's when they were read back to it, else the
  * genesis's (undefined when the node no longer holds it).
  *
  * A new chain's difficulty starts at next to nothing and climbs under 1% a
@@ -188,7 +189,7 @@ export async function deliveredHashrate(reader, path, { genesis, since = Date.no
   // From `since` when the read reaches back that far; else from the oldest block, whose own work came before it.
   const whole = !young && read.complete === true, blocks = Math.max(0, whole ? read.length : read.length - 1);
   const warming = young && (blocks < ENOUGH_BLOCKS || 4 * (last - read.at(-1).timestamp) < blocks * Number((await reader.spec(path)).targetBlockTime));
-  return { rate: whole || blocks ? creditedHashrate(read, { from: whole ? since : undefined, to: now }).totalRate : undefined, blocks, last, started: began, warming };
+  return { rate: whole || blocks ? creditedHashrate(read, { from: whole ? since : undefined, to: now }).totalRate : undefined, blocks, last, started: began, warming, proven: blocks > 0 && read.proven === true };
 }
 
 /**
