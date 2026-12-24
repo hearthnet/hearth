@@ -46,6 +46,8 @@ test("a buyer is stopped before signing what the host would not run", async () =
   const over = await ask({}, market(60n, [lease(G2, 50n, BOB, 60n)], [G2]));
   assert.equal(over.actions[1].oldValue, lease(G2, 50n, BOB, 60n).text, "an ended one is replaced"); assert.equal(over.actions[2].oldValue, G2.value, "and what it left");
   await assert.rejects(ask({}, market(60n, [lease(G1, 50n, ANN, 60n)])), /your lease of this chain has ended/);
+  const big = mint(PATH), padded = JSON.stringify({ ...JSON.parse(big.value), proofs: Array(8).fill("AAAA".repeat(20_000)) });
+  await assert.rejects(ask({ value: padded }), /480,000 bytes/);
   assert.equal(renewLease({ m: market(10n), lease: lease(G1, 50n, ANN, 10n), terms: TERMS }).until, 110n);
   assert.equal(renewLease({ m: market(90n), lease: lease(G1, 50n, ANN, 90n), terms: TERMS }).until, 151n, "a lapsed one from the next block");
   const less = { m: market(10n), lease: lease(G1, 50n, ANN, 10n), terms: TERMS.replace("hashrate 5000", "hashrate 1000") };
@@ -89,7 +91,8 @@ test("a replacement that settles is run instead, once", async () => {
   await n.pass(market(11n + SETTLED, [BOBS(31n)], [G2])); assert.equal(n.drops, 1); await n.pass(market(32n, [BOBS(32n)], [G2])); assert.equal(n.runs.get(PATH), G2.cid);
   n.runs.set(PATH, G1.cid); // a heavier chain, served by others, comes back
   for (let h = 33n; h < 120n; h += 10n) await n.pass(market(h, [BOBS(h)], [G2]));
-  assert.equal(n.drops, 1, "not dropped again and again");
+  assert.equal(n.drops, 2, "dropped again when it comes back, then left out: not again and again"); assert.deepEqual(n.hosted, []);
+  n.runs.delete(PATH); await n.pass(market(130n, [lease(G2, 900n, BOB, 130n)], [G2])); assert.equal(n.runs.get(PATH), G2.cid, "tried anew when it is renewed");
 });
 
 test("what ended is dropped and cleared after it settles, its genesis too when never taken", async () => {
@@ -117,7 +120,7 @@ test("an ended lease's pins go, but not what another lease or the sponsor needs"
   assert.ok(n.pins.has(G1.cid) && n.pins.has(MODULE_CID));
   await n.pass(market(40n, [lease2(G3, NOW, 500n, 40n)]));
   assert.ok(!n.pins.has(G1.cid) && n.pins.has(G3.cid) && n.pins.has(MODULE_CID) && n.pins.has("bafythesponsors"));
-  assert.deepEqual(readdirSync(join(n.dir, "genesis")), [`${G3.cid}.json`]);
+  assert.deepEqual(readdirSync(join(n.dir, "genesis")).map((f) => f.split("-")[0]), [`${G3.cid}`]);
   assert.deepEqual(n.hosted, [NOW]);
 });
 
@@ -134,6 +137,29 @@ test("another's lease naming the same genesis, before or beside it, keeps nobody
   const beside = hostNode(); await beside.pass(market(10n, [eve(10n), ANNS(10n)], [junk, G1])); assert.equal(beside.runs.get(PATH), G1.cid); assert.deepEqual(beside.hosted, [PATH]);
   const before = hostNode(); await before.pass(market(10n, [eve(10n)], [junk])); await before.pass(market(11n, [eve(11n), ANNS(11n)], [junk, G1])); assert.equal(before.runs.get(PATH), G1.cid);
   await before.pass(market(12n, [eve(12n), ANNS(12n)], [{ ...G1, path: EVES }, G1])); assert.deepEqual(before.hosted, [PATH], "nor is the genesis run at another path");
+});
+
+test("one genesis proven at two paths, leased by two buyers, runs at both, each from its own copy", async () => {
+  // No premine, so nothing in the genesis names its path: Eve can prove Ann's at hers.
+  for (const EVES of ["Nexus/testnet/0eve", "Nexus/testnet/zeve"]) {
+    const n = hostNode(), a = mint(PATH), e = mint(EVES); assert.equal(a.cid, e.cid);
+    const leases = (h) => [lease(a, 500n, ANN, h), lease2(e, EVES, 500n, h)].sort((x, y) => (x.key < y.key ? -1 : 1)), left = [a, { ...e, path: EVES }];
+    await n.pass(market(10n, leases(10n), left)); assert.deepEqual([n.runs.get(PATH), n.runs.get(EVES)], [a.cid, a.cid]);
+    n.again(11n); n.runs.clear(); await n.pass(market(12n, leases(12n))); assert.deepEqual([n.runs.get(PATH), n.runs.get(EVES)], [a.cid, a.cid], "and again after a restart");
+    assert.equal(n.logs.filter((l) => /did not take|cannot host/.test(l)).length, 0);
+  }
+});
+
+test("a lease that changes what its chain needs is judged again, by the copy the host kept", async () => {
+  const n = hostNode(); await n.pass(market(10n, [ANNS(10n)], [G1])); assert.deepEqual(n.hosted, [PATH]);
+  const less = (h) => lease(G1, 900n, ANN, h, { throughput: 1n, storage: 1n });
+  await n.pass(market(11n, [less(11n)])); assert.match(n.logs.at(-1), /cannot host .*above/); await n.pass(market(40n, [less(40n)])); assert.deepEqual(n.hosted, []);
+  n.again(41n); await n.pass(market(42n, [less(42n)])); assert.deepEqual(n.hosted, []);
+});
+
+test("a genesis its buyer sends again is taken when the host lost its copy", async () => {
+  const n = hostNode(); n.hosted = [PATH]; n.again(10n);
+  await n.pass(market(11n, [ANNS(11n)])); assert.equal(n.runs.get(PATH), undefined); await n.pass(market(12n, [ANNS(12n)], [G1])); assert.equal(n.runs.get(PATH), G1.cid);
 });
 
 test("a chain that needs more than its lease says is not hosted, whatever the host sells now", async () => {

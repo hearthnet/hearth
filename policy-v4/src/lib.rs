@@ -15,13 +15,17 @@
 //!   - It starts where there is none, or the last one ended, or its buyer
 //!     signs it away. Two buyers of one path write one key, so the second
 //!     never lands and pays nothing.
+//!     A buyer may replace its own at a host that sells renewals only: that
+//!     adds no chain.
 //!   - It is renewed by anyone: the same genesis, buyer and needs, a later
 //!     `until`. A higher hash rate is paid for from now, on all the time
-//!     left; only the buyer takes a lower one.
+//!     left; only the buyer takes a lower one. A renewal both sign hands it
+//!     to another buyer, its time kept.
 //!   - It is removed by its buyer, or by anyone once ended.
 //! - `genesis/<host>/<path>`: what the host needs to start the chain, written
 //!   or replaced right after that lease, signed by its buyer; deleted by the
-//!   host.
+//!   host. Printable ASCII, and small enough that a block holds the old and
+//!   the new, and an operator's request holds either as JSON.
 //!
 //! In one transaction an offer's assert comes before its leases, and a genesis
 //! right after its lease, so one pass checks it all, whatever it holds.
@@ -33,9 +37,10 @@
 use lattice_policy_rules::{decimal, is_address, transaction_body, Body, Signers};
 lattice_policy_rules::lattice_policy_abi!(crate::validate);
 
-/// The longest offer, and the longest name of a leased chain, in bytes.
+/// The longest offer, name of a leased chain, and genesis, in bytes.
 const OFFER_BYTES: usize = 2048;
 const NAME_BYTES: usize = 64;
+const GENESIS_BYTES: usize = 480_000;
 
 pub fn validate(context: &[u8], scratch: &mut [u32]) -> bool {
     (|| {
@@ -86,15 +91,18 @@ fn check(body: &Body, signers: &Signers, height: u64, context: &[u8]) -> Option<
                 outside_market(context, path)?;
                 let (a, b) = (&new.size, &terms.size);
                 (a.hashrate <= b.hashrate && a.throughput <= b.throughput && a.storage <= b.storage).then_some(())?;
+                let own = old.as_ref().is_some_and(|o| o.buyer == new.buyer);
+                let handed = old.as_ref().is_some_and(|o| signers.is_signer(o.buyer).is_some()) && signers.is_signer(new.buyer).is_some();
+                let same = |o: &Lease| o.genesis == new.genesis && o.size.throughput == a.throughput && o.size.storage == a.storage;
                 let from = match old {
-                    Some(old) if old.genesis == new.genesis && old.buyer == new.buyer => {   // renew
+                    Some(old) if same(&old) && (own || handed) => {   // renew
                         let (a, b) = (&old.size, &new.size);
-                        (new.until > old.until && a.throughput == b.throughput && a.storage == b.storage).then_some(())?;
+                        (new.until > old.until).then_some(())?;
                         if b.hashrate < a.hashrate { signers.is_signer(old.buyer)?; }
                         if b.hashrate > a.hashrate { height } else { old.until.max(height) }
                     }
                     _ => {   // start
-                        (terms.new && over).then_some(())?;
+                        ((terms.new || own) && over).then_some(())?;
                         signers.is_signer(new.buyer)?;
                         height
                     }
@@ -105,7 +113,11 @@ fn check(body: &Body, signers: &Signers, height: u64, context: &[u8]) -> Option<
                 (paid, wrote) = (true, Some((id, new.buyer)));
             }
             (b"genesis", Some(_)) => match action.new_value {
-                Some(_) => { let (lease, buyer) = last?; (lease == id).then_some(())?; signers.is_signer(buyer)?; }
+                Some(v) => {
+                    let (lease, buyer) = last?;
+                    (lease == id && v.len() <= GENESIS_BYTES && v.iter().all(|b| (b' '..=b'~').contains(b))).then_some(())?;
+                    signers.is_signer(buyer)?;
+                }
                 None => signers.is_signer(host)?,
             },
             _ => return None,

@@ -11,7 +11,7 @@ import { creditedHashrate, formatRate, workOf } from "./mining.mjs";
 import { list, get, volumeLoader } from "./state.mjs";
 
 /** The CID of chain/policy-v4.wasm: the policy whose records these are. */
-export const LEASE_POLICY = "bafyreid6bingnyq2agysso6r7cxiv5idbyytxriov3utvamh7ztlxi6aya";
+export const LEASE_POLICY = "bafyreifpijyxfagywtvf5qg57jjbjfyaf4ajab2orf7smiqpc4yjukbfky";
 
 /** Why this version must not work on the market `path` whose spec is `spec` (its policy not exactly LEASE_POLICY), or undefined. */
 export function leaseMismatch(spec, path) {
@@ -24,6 +24,9 @@ export function leaseMismatch(spec, path) {
 export const offerKey = (host) => `offer/${host}`;
 export const leaseKey = (host, path) => `lease/${host}/${path}`;
 export const genesisKey = (host, path) => `genesis/${host}/${path}`;
+
+/** The longest genesis the policy takes, as an order value. */
+const GENESIS_BYTES = 480_000;
 
 const NUMBERS = ["price", "period", "throughput", "storage", "hashrate"];
 
@@ -98,6 +101,7 @@ export async function startLease(sdk, { m, host, terms, path, value, buyer, peri
   if (!t) throw new Error("the host's terms do not parse");
   if (t.sells !== "new") throw new Error("this host takes no new chains now, only renewals");
   if (!t.under.includes(parentOf(path))) throw new Error(`this host does not sell under ${parentOf(path)}`);
+  if (value.length > GENESIS_BYTES) throw new Error(`this genesis is ${value.length} bytes with its policy modules; the market takes at most 480,000 bytes`);
   const why = genesisProblem(sdk, { value, path, terms: t });
   if (why) throw new Error(`this host would not run this genesis: ${why}`);
   const old = m.leases.find((l) => l.host === host && l.path === path);

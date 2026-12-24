@@ -9,7 +9,7 @@
   "halfLife": 100,
   "wasmPolicies": [
     {
-      "moduleCID": "bafyreid6bingnyq2agysso6r7cxiv5idbyytxriov3utvamh7ztlxi6aya",
+      "moduleCID": "bafyreifpijyxfagywtvf5qg57jjbjfyaf4ajab2orf7smiqpc4yjukbfky",
       "abiVersion": 1,
       "scope": "transaction",
       "entrypoint": "lattice_validate_transaction"

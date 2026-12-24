@@ -151,14 +151,25 @@ fn carry(c: &Chain, mut t: Tx, path: &str, value: &str) -> Tx { let k = gk(path)
         (vec![2], Some(lv(R, h + 100, 2)), 50, Err("policy"), "a stranger does not take it"), (vec![0], Some(lv(R, h + 100, 0)), 50, Err("policy"), "nor the host"),
         (vec![2], Some(lv(G, h + 100, 2)), 50, Err("policy"), "nor the same genesis for another buyer"), (vec![0], None, 0, Err("policy"), "nor does the host remove it"),
         (vec![1], Some(lv(R, h + 100, 1)), 50, Ok(()), "another genesis, paid from now"), (vec![1], Some(lv(R, h + 1000, 1)), 450, Err("policy"), "the time left does not carry over"),
-        (vec![1], Some(lv(G, h + 100, 2)), 50, Err("policy"), "the new buyer signs too"), (vec![1, 2], Some(lv(G, h + 100, 2)), 50, Ok(()), "handed to another"),
+        (vec![1], Some(lv(G, h + 100, 2)), 50, Err("policy"), "the new buyer signs too"), (vec![1, 2], Some(lv(G, 1012, 2)), 50, Ok(()), "both sign: handed on, its time kept"), (vec![1, 2], Some(lv(G, 1112, 2)), 50, Err("policy"), "a period buys a period"), (vec![1], Some(lv(G, 1012, 2)), 50, Err("policy"), "not to one who did not sign"), (vec![2], Some(lv(G, 1012, 2)), 50, Err("policy"), "nor by one"), (vec![1, 2], Some(lv(G, h + 100, 2)), 50, Err("policy"), "never shortened"),
+        (vec![1], Some(lv(G, h + 100, 1).replace("9 9", "8 9")), 50, Ok(()), "its needs corrected, paid from now"), (vec![2], Some(lv(G, 1111, 1).replace("9 9", "8 9")), 50, Err("policy"), "by nobody else"),
         (vec![1], None, 0, Ok(()), "left")] { let mut d = c.clone(); let t = signed(&d, by, v, pay); assert_eq!(d.one(&t), want, "{note}"); }
+}
+#[test] fn a_full_host_still_lets_a_buyer_correct_its_own() {
+    let mut c = market(); let t = buy(&c, 1, APP, lv(G, 1011, 1), 500); c.one(&t).unwrap(); let t = set_offer(&c, Some(terms("renewals"))); c.one(&t).unwrap();
+    for at in [c.height + 1, 1500] { let mut d = c.clone(); if at > d.height + 1 { d.skip_to(at - 1); }
+        let t = buy(&d, 2, APP, lv(R, at + 100, 2), 50); assert_eq!(d.clone().one(&t), Err("policy"), "nobody else"); let t = buy(&d, 1, APP, lv(R, at + 100, 1), 50); assert_eq!(d.one(&t), Ok(())); }
+}
+#[test] fn a_genesis_can_always_be_replaced_and_deleted() {
+    let c = market(); let at = |v: String| { let mut t = buy(&c, 1, APP, lv(G, 111, 1), 50); t.actions.push((gk(APP), None, Some(v))); c.clone().one(&t).is_ok() };
+    assert!(at("x".repeat(480_000)) && !at("x".repeat(480_001)) && at(" {\"~\"}".into()));
+    for bad in ["\u{1}", "\n", "\u{7f}", "\u{e9}"] { assert!(!at(bad.into()), "{bad:?}"); }
 }
 #[test] fn a_lease_says_what_its_chain_needs() {
     let mut c = market(); let v = |until: u64, size: &str| format!("{} {until} {} {size}", who(G), who(1));
     for (size, want) in [("700 9 9", Ok(())), ("0 0 0", Ok(())), ("701 9 9", Err("policy")), ("700 10 9", Err("policy")), ("700 9 10", Err("policy")), ("700 9", Err("policy")), ("700 9 9 9", Err("policy")), ("700 09 9", Err("policy"))] { let mut d = c.clone(); let t = buy(&d, 1, APP, v(111, size), 50); assert_eq!(d.one(&t), want, "{size}"); }
     let t = buy(&c, 1, APP, v(111, "700 5 5"), 50); c.one(&t).unwrap();
-    for size in ["700 6 5", "700 5 4"] { let t = buy(&c, 1, APP, v(211, size), 50); assert_eq!(c.clone().one(&t), Err("policy"), "fixed while it runs"); }
+    for size in ["700 6 5", "700 5 4"] { let mut t = buy(&c, 1, APP, v(211, size), 50); t.signers = vec![who(3)]; t.coin[0].0 = who(3); assert_eq!(c.clone().one(&t), Err("policy"), "nobody but its buyer changes them"); }
     let t = set_offer(&c, Some(terms("new").replace("storage 9", "storage 5").replace("throughput 9", "throughput 5"))); c.one(&t).unwrap();
     let t = buy(&c, 1, APP, v(211, "700 5 5"), 50); assert_eq!(c.clone().one(&t), Ok(()), "smaller limits that still take it");
     let t = set_offer(&c, Some(terms("new").replace("storage 9", "storage 4"))); c.one(&t).unwrap();
@@ -218,7 +229,7 @@ fn carry(c: &Chain, mut t: Tx, path: &str, value: &str) -> Tx { let k = gk(path)
             let mut t = match r(12) { 0 => set_offer(&c, match r(4) { 0 => None, 1 => Some(terms("renewals")), _ => Some(terms("new")) }),
                 1 => { let mut t = drop_lease(&c, b); t.actions[0] = (lk(0, path), old.clone(), None); t }
                 _ => { let mut v = lv(G + r(3) as usize, until, b); if r(2) == 0 { if let Some(o) = &old { let p: Vec<_> = o.split(' ').collect(); v = format!("{} {until} {} {RATE} 9 9", p[0], p[2]); } } buy(&c, b, path, v, n as i64 * PRICE - (r(5) == 0) as i64) } };
-            if r(15) == 0 { t.signers = vec![who(1 + r(5) as usize)]; } if r(30) == 0 && t.actions.len() > 1 { t.actions.remove(0); }
+            if r(15) == 0 { t.signers = vec![who(1 + r(5) as usize)]; } if r(8) == 0 { let s = who(1 + r(5) as usize); if !t.signers.contains(&s) { t.signers.push(s); } } if r(30) == 0 && t.actions.len() > 1 { t.actions.remove(0); }
             batch.push(t);
         }
         for t in &batch { if validate(&context(t, c.height + 1), &mut [0; 256]) { let d = r(1000); assert!(validate(&context(t, c.height + 1 + d), &mut [0; 256]), "valid now, refused {d} blocks later: {t:?}"); later += 1; } }
@@ -232,7 +243,7 @@ fn carry(c: &Chain, mut t: Tx, path: &str, value: &str) -> Tx { let k = gk(path)
                 assert!(!k.ends_with("/testnet"), "an ancestor was sold");
                 if let Some((g, u, b)) = &old { if h < *u && !t.signers.contains(b) { let n = new.as_ref().expect("a live lease was removed"); assert!(n.0 == *g && n.2 == *b && n.1 > *u, "a live lease was taken or cut short"); } }
                 let Some(n) = new else { drops += 1; continue; };
-                let from = match &old { Some(o) if o.0 == n.0 && o.2 == n.2 => { renews += 1; o.1.max(h) } Some(_) => { takes += 1; h } None => { starts += 1; h } };
+                let from = match &old { Some(o) if o.0 == n.0 && (o.2 == n.2 || t.signers.contains(&o.2)) => { renews += 1; o.1.max(h) } Some(_) => { takes += 1; h } None => { starts += 1; h } };
                 let blocks = n.1.saturating_sub(from); let mut k = 0; while k * PERIOD < blocks { k += 1; } owed += k as i64 * PRICE;
             }
         }
