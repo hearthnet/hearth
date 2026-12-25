@@ -201,6 +201,9 @@ try {
   assert.match(now.out, /no offer of this key is on sale/);
   assert.match(now.out, /nobody had paid time left/);
   say("PASS");
+} catch (error) {
+  say(`failed at market height ${await height(MARKET).catch((e) => e.message)}, the seller's exit ${seller?.exitCode}; its log ends:\n${sellerLog().split("\n").slice(-80).join("\n")}`);
+  throw error;
 } finally {
   keeper?.stop();
   seller?.kill();
