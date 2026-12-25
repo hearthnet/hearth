@@ -214,7 +214,7 @@ try {
   say("PASS");
 } catch (error) {
   say(error.stack);
-  say(`failed at market height ${await height(MARKET).catch((e) => e.message)}, the seller's exit ${seller?.exitCode}; its log ends:\n${sellerLog().split("\n").slice(-80).join("\n")}`);
+  say(`failed at market height ${await height(MARKET).catch((e) => e.message)}, the seller's exit ${seller?.exitCode}; its log ends:\n${sellerLog().split("\n").filter((l) => !/Z mined /.test(l)).slice(-80).join("\n")}`);
   throw error;
 } finally {
   keeper?.stop();
