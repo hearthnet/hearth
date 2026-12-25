@@ -172,9 +172,11 @@ async function nodeRoot({ create = false, install = false } = {}) {
 
 /** The tunnel to this node's public read port and its sponsor, once `openPublic` has opened it. */
 let tunnel, tunnelGone = fail;
+/** What `/hearth/host` answers there: `{ market, host }` while the seller runs. */
+let selling;
 /** Opens the tunnel and has the node announce its address: a node not running yet is started after this. */
 async function openPublic(root) {
-  const proxy = await startProxy({ nodePort: publicReadPort(root), sponsorPort: Number(a["sponsor-port"] ?? 8650) });
+  const proxy = await startProxy({ nodePort: publicReadPort(root), sponsorPort: Number(a["sponsor-port"] ?? 8650), selling: () => selling });
   const { cloudflared } = await installTools({ home: homedir(), pinned: TUNNEL });
   watchExit();   // a signal while it waits ends the tunnel too
   tunnel = await openTunnel({ bin: cloudflared, port: proxy.port, log: (line) => console.log(line) });
@@ -560,11 +562,12 @@ try {
   }
 
   const child = spawn(process.execPath, [join(HERE, "../host/sell-hosting.mjs"), ...sellArgs, ...(a.public ? ["--sponsor-loopback"] : []), "--lattice", a.lattice], { stdio: "inherit" });
+  selling = { market: a.market, host: address };
   let stopping = false;
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { stopping = true; child.kill(signal); });
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { stopping = true; selling = undefined; child.kill(signal); });
   let gone = false;
   child.on("exit", (code, signal) => process.exit(gone ? 1 : code ?? (signal ? 1 : 0)));
-  tunnelGone = (why) => { if (stopping) return; gone = true; console.error(`hearth: ${why}: stopping the seller`); child.kill("SIGTERM"); };
+  tunnelGone = (why) => { if (stopping) return; gone = true; selling = undefined; console.error(`hearth: ${why}: stopping the seller`); child.kill("SIGTERM"); };
 } catch (e) {
   fail(e.message);
 }
