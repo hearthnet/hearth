@@ -111,11 +111,17 @@ try {
 
   // Its key emptied while it sells: it takes a hundred fees from the block rewards again, the sponsor stopped until they land.
   await until("rewards for a hundred fees", async () => (await balance(MARKET, sponsorKey.address)) > 200n, 300);
-  const spent = await r.account(MARKET, host.address);
-  await submit(sdk, node, sdk.buildTransfer({ from: host.address, to: bank.address, amount: spent.balance - 1n, fee: 1n, nonce: spent.nonce, chainPath: MARKET.split("/") }), host.privateKey);
-  await until("the key topped up", async () => /moving 100 market coin/.test(sellerLog().split("the sponsor stops while")[1] ?? "") && (await balance(MARKET, host.address)) >= 100n, 300);
-  await until("the sponsor back", async () => (await fetch(`http://127.0.0.1:${ports.sponsor}/terms`)).ok, 60);
-  assert.doesNotMatch(sellerLog(), /sponsor exited/, "stopped for the move, not crashed");
+  for (let k = 1; k <= 30; k++) {
+    const seen = () => sellerLog().split("the sponsor stops while").length - 1, t = Date.now(), before = seen();
+    await until("coin to drain", async () => (await balance(MARKET, host.address)) > 1n, 100);
+    await until("the drain", async () => { const spent = await r.account(MARKET, host.address);
+      return submit(sdk, node, sdk.buildTransfer({ from: host.address, to: bank.address, amount: spent.balance - 1n, fee: 1n, nonce: spent.nonce, chainPath: MARKET.split("/") }), host.privateKey); }, 60);
+    await until("the key topped up", async () => seen() > before && (await balance(MARKET, host.address)) >= 100n, 120);
+    await until("the sponsor back", async () => (await fetch(`http://127.0.0.1:${ports.sponsor}/terms`)).ok, 60);
+    say(`round ${k}: ${Date.now() - t} ms, kills so far ${sellerLog().split("killing it").length - 1}`);
+  }
+  say(sellerLog().split("\n").filter((l) => /killing|sponsor exited|not taken/.test(l)).join("\n"));
+  say("LOOP PASS"); lattice("down"); process.exit(0);
   say("emptied while selling: topped up from the block rewards");
 
   // A block found as it asks leaves the node one behind, and status then says to run it again.

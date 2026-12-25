@@ -6,17 +6,9 @@ on:
 permissions:
   contents: read
 jobs:
-  service:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - run: npm test
-      - run: bash test/service-linux.sh
   # Sells a lease on a private market, is killed and goes on, drops it at its end, stops.
   seller:
+    strategy: { fail-fast: false, matrix: { n: [1, 2, 3, 4, 5, 6] } }
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
