@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { announce, openTunnel, startProxy, startTunnel, unannounce } from "../host/public.mjs";
+import { announce, openTunnel, ownTunnel, startOwnTunnel, startProxy, startTunnel, unannounce } from "../host/public.mjs";
 import { installTools } from "../host/runtime.mjs";
 
 const temp = () => mkdtempSync(join(tmpdir(), "hearth-public-"));
@@ -118,7 +118,7 @@ test("a quick tunnel Cloudflare refuses for now is tried again, then the last fa
   const start = async () => { if (++n < 3) throw new Error("cloudflared exited (1) before giving a URL:\nquick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"); return { url: "https://ok.trycloudflare.com" }; };
   assert.deepEqual(await openTunnel({ start, delaysMs: [1, 1, 1], log: (l) => said.push(l) }), { url: "https://ok.trycloudflare.com" });
   assert.equal(n, 3);
-  assert.match(said[0], /no quick tunnel yet \(status 429: \[10000\] Tunnelstore request failed\): trying again in 0.001 s/);
+  assert.match(said[0], /no tunnel yet \(status 429: \[10000\] Tunnelstore request failed\): trying again in 0.001 s/);
   n = 0;
   await assert.rejects(openTunnel({ start: async () => { n++; throw new Error("boom"); }, delaysMs: [1, 1] }), /boom/);
   assert.equal(n, 3, "the first try and one per wait");
@@ -182,4 +182,37 @@ else { process.on("SIGUSR2", () => process.exit(75)); fs.mkdirSync(at("chains/Ne
 `); chmodSync(lattice, 0o755);
   const node = await runManagedNode({ home, lattice, log: () => {}, pollMs: 50 });
   try { assert.equal(await announce({ lattice, root: node.root, url: A, runs: true, everyMs: 20 }), A); assert.ok(node.running()); } finally { node.stop(); }
+});
+
+test("a tunnel of the seller's own: its address once connected, its token never on the command line", async () => {
+  const dir = temp(), bin = join(dir, "cloudflared"), token = join(dir, "token"), args = join(dir, "args");
+  writeFileSync(token, "secret-token\n");
+  writeFileSync(bin, `#!/bin/sh\necho "$@" > ${args}\necho 'INF Starting tunnel' >&2; sleep 0.2; echo 'INF Registered tunnel connection connIndex=0' >&2; sleep 30\n`); chmodSync(bin, 0o755);
+  const own = ownTunnel({ "public-url": "https://host1.example.org/", "tunnel-token-file": token });
+  assert.deepEqual(own, { url: "https://host1.example.org", tokenFile: token });
+  const { url, child } = await startOwnTunnel({ bin, port: 7, ...own });
+  child.kill("SIGTERM");
+  assert.equal(url, "https://host1.example.org");
+  assert.equal(readFileSync(args, "utf8").trim(), `tunnel --no-autoupdate run --token-file ${token} --url http://127.0.0.1:7`);
+  writeFileSync(bin, "#!/bin/sh\necho 'ERR Unauthorized: Invalid tunnel secret' >&2; exit 1\n");
+  await assert.rejects(startOwnTunnel({ bin, port: 7, ...own }), /exited \(1\) before giving a connection:\nERR Unauthorized/);
+});
+
+test("the flags of a tunnel of the seller's own go together", () => {
+  const token = join(temp(), "token"); writeFileSync(token, "t");
+  const at = (flags) => () => ownTunnel({ "public-url": "https://h.example.org", "tunnel-token-file": token, ...flags });
+  assert.equal(ownTunnel({}), undefined);
+  assert.throws(at({ "tunnel-token-file": undefined }), /takes both/);
+  assert.throws(at({ "public-url": undefined }), /takes both/);
+  for (const bad of ["http://h.example.org", "h.example.org", "https://h.example.org/sponsor"]) assert.throws(at({ "public-url": bad }), /https address with no path/);
+  assert.throws(at({ "tunnel-token-file": `${token}.none` }), /no tunnel token at/);
+  assert.throws(at({ "key-only": true }), /leave out/);
+});
+
+test("the seller's own address takes the place of a quick tunnel's, and is then kept without a restart", async () => {
+  const MINE = "https://host1.example.org", l = latticeOf({ publicReadURL: A }), said = [];
+  assert.equal(await announce({ url: MINE, runs: true, run: l.run }), MINE);
+  l.asked.length = 0;
+  assert.equal(await announce({ url: MINE, runs: true, run: l.run, log: (s) => said.push(s) }), MINE);
+  assert.deepEqual([l.asked, said], [["config get publicReadURL"], []]);
 });
