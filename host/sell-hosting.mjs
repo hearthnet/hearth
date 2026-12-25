@@ -367,7 +367,10 @@ async function pass() {
       catch (e) { log("closing: waiting for the close of the offer to land:", e.message); }
       return;
     }
-    if (offerOut.read()) log("closing: the last offer sent may still land, so it waits to close it");
+    const sent = offerOut.read();
+    // Its turn taken, it landed or never will. The market was read before the account: the next pass sees which.
+    if (sent && sellerAccount.nonce > sent.nonce) offerOut.clear();
+    else if (sent) log("closing: the last offer sent may still land, so it waits to close it");
     else if (!paid.size && !state.paths.size && !clear.length) {
       const { fragment, condition } = await readFragment();
       if (fragment.hostedChains) await rpc(FRAGMENT, undefined, "DELETE", condition);
