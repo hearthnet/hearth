@@ -63,7 +63,7 @@ import { DEFAULT_MARKET, DEFAULT_TERMS, PROMISE_PERCENT, WHY_SELL, offerTerms, D
 import { boundToNode } from "../host/hearth.mjs";
 import { sponsorAnswers, sponsorBinary, sponsorStorage, unpin } from "../host/sponsor.mjs";
 import { freePort, initManagedNode, installTools, keepManagedNode, managedRoot, nodeAnswers, runManagedNode, TUNNEL, watchExit } from "../host/runtime.mjs";
-import { PUBLIC_READ_PORT, announce, openTunnel, startProxy, unannounce } from "../host/public.mjs";
+import { PUBLIC_READ_PORT, announce, openTunnel, ownTunnel, startOwnTunnel, startProxy, unannounce } from "../host/public.mjs";
 import { REMOTE_STORAGE, paidChains, promiseLines, report } from "../host/status.mjs";
 import { stop } from "../host/stop.mjs";
 import { miner } from "../host/pace.mjs";
@@ -75,7 +75,7 @@ const NODE = "[--root <node root> | --node <url> --token-file <file>] [--key <fi
 const VERBS = {
   sell: `hearth sell [--price ${DEFAULT_TERMS.price}] [--period ${DEFAULT_TERMS.period}] [--throughput ${DEFAULT_TERMS.throughput}] [--storage ${DEFAULT_TERMS.storage}]
                    [--under <path>]... [--hashrate <hashes/s>] [--max-chains <n>]
-                   [--public | --key-only] [--market ${DEFAULT_MARKET}] ${NODE}
+                   [--public | --key-only] [--public-url <https url> --tunnel-token-file <file>] [--market ${DEFAULT_MARKET}] ${NODE}
                    [--interval 30] [--fee <n>] [--once]
                    [--sponsor-bin <path>] [--sponsor-port 8650] [--sponsor-url <https url>]
                    [--storage-rate ${DEFAULT_STORAGE_RATE}] [--storage-budget 256M]
@@ -102,7 +102,7 @@ try { parsed = parseArgs({
   options: {
     root: { type: "string" }, node: { type: "string" }, "token-file": { type: "string" },
     market: { type: "string", default: DEFAULT_MARKET }, key: { type: "string" },
-    hashrate: { type: "string" }, "max-chains": { type: "string" }, public: { type: "boolean" }, "key-only": { type: "boolean" },
+    hashrate: { type: "string" }, "max-chains": { type: "string" }, public: { type: "boolean" }, "key-only": { type: "boolean" }, "public-url": { type: "string" }, "tunnel-token-file": { type: "string" },
     lattice: { type: "string" }, interval: { type: "string", default: "30" }, "storage-budget": { type: "string" }, once: { type: "boolean", default: false }, fee: { type: "string" },
     throughput: { type: "string" }, storage: { type: "string" }, period: { type: "string" }, price: { type: "string" },
     under: { type: "string", multiple: true },
@@ -179,19 +179,20 @@ async function openPublic(root) {
   const proxy = await startProxy({ nodePort: publicReadPort(root), sponsorPort: Number(a["sponsor-port"] ?? 8650), selling: () => selling });
   const { cloudflared } = await installTools({ home: homedir(), pinned: TUNNEL });
   watchExit();   // a signal while it waits ends the tunnel too
-  tunnel = await openTunnel({ bin: cloudflared, port: proxy.port, log: (line) => console.log(line) });
+  const own = ownTunnel(a);
+  tunnel = await openTunnel({ bin: cloudflared, port: proxy.port, log: (line) => console.log(line), ...(own ? { start: (o) => startOwnTunnel({ ...o, ...own }) } : {}) });
   a["sponsor-url"] = `${tunnel.url}/sponsor`;
-  console.log(`public at ${tunnel.url}: the node's public read port, and its sponsor at /sponsor (a Cloudflare quick tunnel to this machine: a new URL each start)`);
+  console.log(`public at ${tunnel.url}: the node's public read port, and its sponsor at /sponsor (${own ? "your own Cloudflare tunnel" : "a Cloudflare quick tunnel to this machine: a new URL each start"})`);
   // Buyers reach the chains only through it: without it, end, failed (a service starts it all again). Once there is a seller, it is stopped first.
   tunnel.child.on("exit", (code) => { tunnelGone(`the tunnel stopped (cloudflared exited ${code})`); });
   // The tunnel may have taken minutes: another hearth command may have started the node meanwhile.
-  const own = root === managedRoot(homedir()), runs = !own || await nodeAnswers(root);
-  if (runs && own && boundToNode({ platform: process.platform, home: homedir() })) {
+  const managed = root === managedRoot(homedir()), runs = !managed || await nodeAnswers(root);
+  if (runs && managed && boundToNode({ platform: process.platform, home: homedir() })) {
     console.log("pages can't find what this node hosts yet: its services were written by an older Hearth. Run hearth sell --install again, then load them as it says");
     return;
   }
   // A node of the operator's own is theirs to restart: nothing may be there to start it again.
-  await announce({ lattice: a.lattice, root, url: tunnel.url, runs, mayRestart: own, log: (line) => console.log(line), answers: () => nodeAnswers(root) });
+  await announce({ lattice: a.lattice, root, url: tunnel.url, runs, mayRestart: managed, log: (line) => console.log(line), answers: () => nodeAnswers(root) });
 }
 
 /** Hearth's own node is reachable by default: with no sponsor URL of the seller's own (nor --key-only), a tunnel. */
@@ -489,6 +490,8 @@ if (verb === "earn") {
 try {
   // Every flag checked, and the node found, before anything is written.
   checkSellFlags(a);
+  const own = ownTunnel(a);
+  if (own) a.public = true;
   // The node: remote with --node, else its root.
   const root = await nodeRoot({ create: true, install: a.install });
   // Beside the node, a sponsor: --sponsor-bin, else one on PATH, else Hearth's own.
@@ -542,7 +545,8 @@ try {
     const program = self.includes("/_npx/") ? [join(bin, "npx"), "--yes", `${name}@${version}`] : [nodePath, self];
     const lattice = a.lattice.includes("/") ? resolve(a.lattice) : onPath(a.lattice) ?? a.lattice;
     // A service restart is not the operator: it never reopens a closed offer.
-    const command = [...program, "sell", ...sellArgs, ...(a.resume ? [] : ["--resume"]), ...(a.public ? ["--public"] : a["key-only"] ? ["--key-only"] : []), "--lattice", lattice];
+    const command = [...program, "sell", ...sellArgs, ...(a.resume ? [] : ["--resume"]), ...(a.public ? ["--public"] : a["key-only"] ? ["--key-only"] : []),
+      ...(own ? ["--public-url", own.url, "--tunnel-token-file", own.tokenFile] : []), "--lattice", lattice];
     const sponsorDir = a["sponsor-bin"]?.includes("/") ? [dirname(resolve(a["sponsor-bin"]))] : [];
     const path = [...new Set([bin, ...(lattice.startsWith("/") ? [dirname(lattice)] : []), ...sponsorDir, "/usr/local/bin", "/usr/bin", "/bin"])].join(delimiter);
     const { units, load, note } = serviceUnits({ platform: process.platform, home: homedir(), command, nodeCommand: root && [lattice, "up", "--root", root], path });

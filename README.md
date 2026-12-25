@@ -195,6 +195,23 @@ and the node must already have `publicRead` and `publicSubmit` set; Hearth
 says how. It never restarts that node: it prints how to announce the
 tunnel's address.
 
+**An address of your own.** Cloudflare limits quick tunnels per internet
+address, and means them for testing. With a domain at Cloudflare, make a
+tunnel of your own account instead (free), once, from any machine:
+
+```
+cloudflared tunnel login
+cloudflared tunnel create host1
+cloudflared tunnel route dns host1 host1.example.org
+(umask 077; cloudflared tunnel token host1 > host1.token)
+npx @hearthnet/hearth sell --public-url https://host1.example.org --tunnel-token-file host1.token
+```
+
+The address then stays across restarts, and `--install` keeps both flags. One
+tunnel serves one host. Whoever holds the token can serve that address, and
+nothing else of your account. To go back to a quick tunnel, also run
+`lattice config unset publicReadURL --root <root>`.
+
 **Keep it running.** `--install` writes units for both the node
 (Hearth's own, or the one at `--root`) and the seller, the seller after the node:
 systemd user units on Linux (`~/.config/systemd/user/hearth-node.service`,
