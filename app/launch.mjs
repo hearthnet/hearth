@@ -15,6 +15,25 @@ export function offersFor({ terms, parent, spec }) {
     .sort((a, b) => a.perBlock - b.perBlock || (a.host < b.host ? -1 : 1));
 }
 
+/** How many times one host's hash rate may be the other's for the two to be picked together. */
+const ALIKE = 4n;
+
+/**
+ * The hosts picked for a buyer, of `offers` (cheapest first): the cheapest
+ * two that promise hash rates alike, else the cheapest two. A chain's
+ * difficulty follows the hash rate it gets, so if a far faster host stops,
+ * the one left takes hours over the next block: a thousand times faster, and
+ * a block due in 30 seconds takes some eight hours.
+ */
+export function pick(offers) {
+  let best;
+  for (const [i, a] of offers.entries()) for (const b of offers.slice(i + 1)) {
+    const [low, high] = a.offer.hashrate < b.offer.hashrate ? [a.offer.hashrate, b.offer.hashrate] : [b.offer.hashrate, a.offer.hashrate];
+    if (high <= low * ALIKE && (!best || a.perBlock + b.perBlock < best[0].perBlock + best[1].perBlock)) best = [a, b];
+  }
+  return best ?? offers.slice(0, 2);
+}
+
 /**
  * Throws when a lease of `path` can't start on the terms the buyer was shown
  * (`chosen`, `[{ host, terms }]`) in the market `m`: a host's terms changed
