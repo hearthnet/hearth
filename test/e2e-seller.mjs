@@ -63,6 +63,7 @@ const balance = async (path, who) => (await r.account(path, who)).balance;
 const height = async (path) => (await r.tip(path)).height;
 
 let seller, keeper;
+const sellerLog = () => { try { return readFileSync(join(root, "seller.log"), "utf8"); } catch { return ""; } };
 try {
   lattice("init");
   configure((t) => { Object.assign(t, { listen: ports.listen, rpc: ports.rpc, publicRead: ports.publicRead, webSocket: 0, publicSubmit: true, minRelayFee: 1 });
@@ -90,7 +91,6 @@ try {
   seller = spawn(process.execPath, [join(ROOT, "bin/hearth.mjs"), "sell", ...sellFlags], { stdio: ["ignore", out, out], env });
   const sponsorKey = JSON.parse(await until("the sponsor's key", async () => readFileSync(join(root, "hearth/sponsor.json"), "utf8"), 60));
   assert.notEqual(sponsorKey.address, host.address);
-  const sellerLog = () => readFileSync(join(root, "seller.log"), "utf8");
   const read = () => leaseMarket(sdk, r, MARKET), offerNow = async () => parseTerms((await read()).offers.get(host.address));
   const offer = await until("the offer", offerNow, 300);
   assert.deepEqual({ ...offer, hashrate: undefined }, { price: 3n, period: 20n, throughput: 20000n, storage: 100000n, hashrate: undefined, sells: "new", under: ["Nexus/testnet"] });
@@ -183,6 +183,8 @@ try {
   assert.doesNotMatch(stopped.out, /not in a block yet/, "the seller mines the market while it closes");
   assert.equal((await read()).offers.has(host.address), false, "the offer is gone");
   assert.equal(seller.exitCode, null, "still serving what is paid"); assert.ok(hosted(LAST));
+  // As when the close took the place of an offer the seller had just sent: that one never lands, and must not hold it up.
+  writeFileSync(join(root, "hearth/offer-sent.json"), JSON.stringify({ nonce: String((await r.account(MARKET, host.address)).nonce - 1n), at: Date.now() }));
   await until("the seller done", async () => seller.exitCode !== null, 600);
   assert.equal(seller.exitCode, 0);
   assert.ok((await height(MARKET)) >= last.until, "not before the lease's end");
@@ -202,6 +204,7 @@ try {
   assert.match(now.out, /nobody had paid time left/);
   say("PASS");
 } catch (error) {
+  say(error.stack);
   say(`failed at market height ${await height(MARKET).catch((e) => e.message)}, the seller's exit ${seller?.exitCode}; its log ends:\n${sellerLog().split("\n").slice(-80).join("\n")}`);
   throw error;
 } finally {
