@@ -30,6 +30,19 @@ test("the proxy: /sponsor goes to the sponsor without the prefix, the rest to th
   } finally { proxy.close(); node.close(); sponsor.close(); }
 });
 
+test("the proxy says whose offer this host answers for, to any page, only while it sells", async () => {
+  const node = await echo("node"); let selling;
+  const proxy = await startProxy({ nodePort: node.address().port, sponsorPort: 1, selling: () => selling }), ask = () => fetch(`http://127.0.0.1:${proxy.port}/hearth/host`);
+  try {
+    assert.equal((await ask()).status, 503, "not selling yet");
+    selling = { market: "Nexus/hearth", host: "bafyhost" };
+    const r = await ask();
+    assert.equal(r.status, 200); assert.equal(r.headers.get("access-control-allow-origin"), "*");
+    assert.deepEqual(await r.json(), selling);
+    selling = undefined; assert.equal((await ask()).status, 503, "stopping");
+  } finally { proxy.close(); node.close(); }
+});
+
 test("the proxy forwards no header a client could pose as another address with, nor hop-by-hop ones", async () => {
   const seen = [];
   const node = await new Promise((ok) => { const s = createServer((req, res) => { seen.push(req.headers); res.setHeader("Connection", "close"); res.end("ok"); }); s.listen(0, "127.0.0.1", () => ok(s)); });

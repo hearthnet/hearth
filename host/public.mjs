@@ -15,12 +15,25 @@ export const PUBLIC_READ_PORT = 8082;
 
 /**
  * A proxy on 127.0.0.1 (`port`, 0 for any): `/sponsor/…` goes to the
- * sponsor on `sponsorPort` without the prefix, anything else to the node's
- * public read port. Resolves to `{ port, close }` once it listens.
+ * sponsor on `sponsorPort` without the prefix, `/hearth/host` is answered
+ * here with what `selling()` gives (`{ market, host }`, the seller's address;
+ * 503 while undefined), anything else goes to the node's public read port.
+ * Resolves to `{ port, close }` once it listens.
+ *
+ * An offer outlives its host, and nothing on the market says where a host
+ * is: by `/hearth/host` a page tells the offers whose host is there now. It
+ * is not signed: claiming another's address only makes an absent host look
+ * present, never the reverse.
  */
-export function startProxy({ port = 0, nodePort, sponsorPort }) {
+export function startProxy({ port = 0, nodePort, sponsorPort, selling = () => undefined }) {
   const server = createServer((req, res) => {
     const path = req.url ?? "/";
+    if (path.split("?")[0] === "/hearth/host") {
+      const now = selling();
+      req.resume();
+      res.writeHead(now ? 200 : 503, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" });
+      return res.end(JSON.stringify(now ?? { error: "not selling yet" }));
+    }
     const sponsor = path === "/sponsor" || path.startsWith("/sponsor/") || path.startsWith("/sponsor?");
     const to = sponsor ? sponsorPort : nodePort;
     const rest = sponsor ? path.slice("/sponsor".length) : path;

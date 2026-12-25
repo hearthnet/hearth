@@ -38,6 +38,8 @@ say "a new host: hearth sell --install, then what it prints"
 fresh; new; hearth sell --install | tee /tmp/install.log; load /tmp/install.log
 ok "serving at its announced address" 'until_ 180 "serving none"'; first=$(url); echo "at $first"
 ok "the seller got to selling" 'until_ 30 selling'
+address=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).address' "$root/hearth/seller.json")
+ok "its address says whose offer it answers for" 'until_ 30 "curl -sf -m 5 $(url)/hearth/host | grep -q $address"'
 ok "nothing restarts for 60 s" 'steady 60'
 ok "the seller was not restarted with the node" '[ "$(show hearth.service NRestarts)" = 0 ]'
 ok "runs without a login" '[ "$(loginctl show-user $USER -p Linger --value)" = yes ]'
