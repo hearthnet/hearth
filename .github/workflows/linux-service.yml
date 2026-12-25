@@ -1,10 +1,8 @@
 # Hearth as systemd user services, on a real systemd: installed, restarted, upgraded, stopped (test/service-linux.sh).
-name: Linux service
+name: Linux
 on:
   workflow_dispatch:
   pull_request:
-  push:
-    branches: [linux-service]
 permissions:
   contents: read
 jobs:
