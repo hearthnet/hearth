@@ -183,6 +183,8 @@ try {
   assert.doesNotMatch(stopped.out, /not in a block yet/, "the seller mines the market while it closes");
   assert.equal((await read()).offers.has(host.address), false, "the offer is gone");
   assert.equal(seller.exitCode, null, "still serving what is paid"); assert.ok(hosted(LAST));
+  // As when the close took the place of an offer the seller had just sent: that one never lands, and must not hold it up.
+  writeFileSync(join(root, "hearth/offer-sent.json"), JSON.stringify({ nonce: String((await r.account(MARKET, host.address)).nonce - 1n), at: Date.now() }));
   await until("the seller done", async () => seller.exitCode !== null, 600);
   assert.equal(seller.exitCode, 0);
   assert.ok((await height(MARKET)) >= last.until, "not before the lease's end");
