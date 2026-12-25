@@ -78,32 +78,35 @@ export function fundingMessage({ address, need, interval }) {
     + `from any account that holds some, or earn it with this machine: hearth earn --sponsor <url>; this seller waits and checks again every ${interval} s.`;
 }
 
+/** The fees one move from the sponsor's key pays for: enough that moves are rare. */
+export const TOP_UP_FEES = 100n;
+
 /**
- * How the seller's key gets the fees of its offer and its close
- * (`2 * fee`), from the balances on the market: `{ ready: true }` once it
- * holds them; else, when it may (`canMove`: no lattice-sponsor signs with
- * the sponsor's key yet), `{ move }`, the coin to move from the sponsor
- * key's block rewards, once it holds that and the move's own fee; else
- * `{ wait }`, what to tell the operator. `otherSponsor`: the port where a
- * lattice-sponsor already answers, which might sign with the same key, so
- * nothing is moved.
+ * How the seller's key keeps the fees of its next two writes (its offer and
+ * its close), from the balances on the market: `{ ready: true }` while it
+ * holds them; else, beside the node (`canMove`), `{ move }`, the coin to
+ * move from the sponsor key's block rewards: TOP_UP_FEES of them, or only
+ * what is missing while that key holds less; else `{ wait }`, what to tell
+ * the operator. `sponsor` is what that key may spend (`sweepReserve` taken
+ * off). `otherSponsor`: the port where a lattice-sponsor not run by this
+ * seller answers, which might sign with the same key, so nothing is moved.
  */
 export function fundingStep({ fee, seller, sponsor, canMove, otherSponsor, chain, address, interval }) {
   const need = 2n * fee;
   if (seller >= need) return { ready: true };
-  const move = need - seller;
-  const send = `send ${move} coin on ${chain} to ${address}, or earn it with this machine: hearth earn --sponsor <url>`;
+  const missing = need - seller, move = sponsor >= (TOP_UP_FEES + 1n) * fee ? TOP_UP_FEES * fee : missing;
+  const send = `send ${missing} coin on ${chain} to ${address}, or earn it with this machine: hearth earn --sponsor <url>`;
   if (canMove && otherSponsor !== undefined) {
     return { wait: `a sponsor already answers on port ${otherSponsor} and may sign with the sponsor's key, so the seller moves nothing from it: `
       + `stop that sponsor, or ${send}. Checking again every ${interval} s.` };
   }
   if (canMove && sponsor >= move + fee) return { move };
   return { wait: canMove
-    ? `the seller's key holds ${seller} of the ${need} market coin its offer and its close cost: waiting for block rewards. `
-      + `This seller's blocks pay the sponsor's key (it holds ${sponsor}), and the seller moves ${move} from it once it holds ${move + fee}. `
+    ? `the seller's key holds ${seller} of the ${need} market coin its next writes cost: waiting for block rewards. `
+      + `This seller's blocks pay the sponsor's key (it has ${sponsor} to spare), and the seller moves ${missing} from it once it has ${missing + fee}. `
       + `Not to wait, ${send}. Checking again every ${interval} s.`
     : fundingMessage({ address, need: { chain, amount: need, balance: seller }, interval })
-      + " The sponsor's key holds the block rewards: hearth sweep moves them here while no sponsor signs with it." };
+      + " The sponsor's key holds the block rewards: hearth sweep, beside the node, moves them here while no sponsor signs with it." };
 }
 
 const SIZE_UNITS = { "": 1, k: 2 ** 10, m: 2 ** 20, g: 2 ** 30, t: 2 ** 40 };
@@ -566,6 +569,9 @@ export function sponsorBooks(dir) {
   };
 }
 
+/** Whether the sponsor `self` signed a transaction on `chain` that may still take a nonce from `nonce` on. */
+export const signedPending = ({ chain, self, nonce, holds = [] }) => holds.some((h) => h.chain === chain && h.signer === self && h.nonce >= nonce);
+
 /**
  * What a sweep of `chain` leaves the sponsor's key `self`: the float, the
  * fees it holds for transactions it signed, and every fund deposit there.
@@ -586,7 +592,7 @@ export async function sweep({ sdk, node, fetchImpl, privateKey, to, chain, float
   const self = sdk.accountFromPrivateKey(privateKey).address;
   const r = reader(sdk, node, { fetchImpl });
   const [{ balance, nonce }, info] = await Promise.all([r.account(chain, self), r.api("/api/chain/info", chain)]);
-  if (holds.some((h) => h.chain === chain && h.signer === self && h.nonce >= nonce)) {
+  if (signedPending({ chain, self, nonce, holds })) {
     throw new Error(`the sponsor signed transactions on ${chain} that have not landed yet: sweep once they have`);
   }
   const cost = BigInt(fee ?? info.minRelayFee ?? 1);

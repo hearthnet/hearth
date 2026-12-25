@@ -100,14 +100,16 @@ terms does not land after a change.
 
 **Funding.** The key needs market coin for its offer and its close (two
 fees). The miner pays the sponsor's key the blocks it makes, so beside the
-node the seller moves those fees from the sponsor's key to its own before it
-starts the sponsor, so nothing else signs with that key. It waits until
-that key holds three fees (the two it moves and the move's own fee); until
-then it says it waits for block rewards, or that you may send the coin or
+node, whenever its own key holds less than two fees, the seller moves a
+hundred from the sponsor's key (only what is missing while that key holds
+less than that). Two signers would race for that key's nonces, so the
+sponsor stops until the move is in a block, and nothing moves while a
+transaction it signed has yet to land. Until the sponsor's key holds three
+fees it says it waits for block rewards, or that you may send the coin or
 earn it with `hearth earn` (below), and checks again each `--interval`. It
-moves nothing if any sponsor already answers on `--sponsor-port` (it could
-sign with the same key), and says so. With `--node`, or once its offer is
-out, it only says what to send, earn or sweep.
+moves nothing if a sponsor it did not start answers on `--sponsor-port` (it
+could sign with the same key), and says so. With `--node` it only says what
+to send, earn or sweep.
 
 **Leases.** Each pass, at the market's tip, the seller reads its leases
 (`lease/<seller>/<path>`: the genesis, the market block it is paid until, the

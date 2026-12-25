@@ -98,8 +98,8 @@ try {
   assert.equal(offer.hashrate, (measured * 80n) / 100n, "four fifths of the rate its miner measured");
   // Its fees came from the sponsor key's block rewards, moved before lattice-sponsor started.
   assert.equal((await r.account(MARKET, host.address)).nonce > 0n, true);
-  assert.match(sellerLog(), /moving 2 market coin of the sponsor key's block rewards to the seller's key for its offer and its close/);
-  assert.ok(sellerLog().indexOf("moving 2 market coin") < sellerLog().indexOf("sponsor on 127.0.0.1"), "the move before lattice-sponsor starts");
+  assert.match(sellerLog(), /moving \d+ market coin of the sponsor key's block rewards to the seller's key for its fees/);
+  assert.ok(sellerLog().indexOf("market coin of the sponsor key's block rewards") < sellerLog().indexOf("sponsor on 127.0.0.1"), "the move before lattice-sponsor starts");
   assert.deepEqual(fragment(), ["Nexus/testnet", MARKET]);
   say("offer", JSON.stringify(offer, (_, v) => (typeof v === "bigint" ? String(v) : v)));
   const terms = await until("the sponsor's terms", async () => (await fetch(`http://127.0.0.1:${ports.sponsor}/terms`)).json(), 60);
@@ -108,6 +108,15 @@ try {
   // The market's blocks come from the seller alone, paid to its sponsor.
   const mined = await until("market blocks paid to the sponsor", async () => (await r.recentBlocks(MARKET, { max: 10 })).filter((b) => b.rewardRecipient === sponsorKey.address).length >= 3 && true, 120);
   assert.ok(mined);
+
+  // Its key emptied while it sells: it takes a hundred fees from the block rewards again, the sponsor stopped until they land.
+  await until("rewards for a hundred fees", async () => (await balance(MARKET, sponsorKey.address)) > 200n, 300);
+  const spent = await r.account(MARKET, host.address);
+  await submit(sdk, node, sdk.buildTransfer({ from: host.address, to: bank.address, amount: spent.balance - 1n, fee: 1n, nonce: spent.nonce, chainPath: MARKET.split("/") }), host.privateKey);
+  await until("the key topped up", async () => /moving 100 market coin/.test(sellerLog().split("the sponsor stops while")[1] ?? "") && (await balance(MARKET, host.address)) >= 100n, 300);
+  await until("the sponsor back", async () => (await fetch(`http://127.0.0.1:${ports.sponsor}/terms`)).ok, 60);
+  assert.doesNotMatch(sellerLog(), /sponsor exited/, "stopped for the move, not crashed");
+  say("emptied while selling: topped up from the block rewards");
 
   // A block found as it asks leaves the node one behind, and status then says to run it again.
   const status = await until("a status with the market synced", async () => {

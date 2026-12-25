@@ -27,11 +27,11 @@
 // closed while it serves none. It runs only on a market whose policy is the
 // v4 one (`leaseMismatch`), and stops on any other. It writes the offer once
 // its key holds the fees of the offer and its close, and again, in place,
-// whenever its terms change. Beside the node, until the key
-// holds them, the seller moves them from the sponsor key's block rewards
-// before it starts lattice-sponsor, so nothing else signs with that key;
-// until that key holds enough, it says it waits for them, or how to send or
-// earn the coin.
+// whenever its terms change. Beside the node, whenever the key holds less,
+// the seller moves a hundred fees from the sponsor key's block rewards,
+// with lattice-sponsor stopped meanwhile, so nothing else signs with that
+// key; until that key holds enough, it says it waits for them, or how to
+// send or earn the coin.
 //
 // Each pass, at the market's tip, it reads its leases and lists the market,
 // the parents it sells under and exactly the chains leased from it, each
@@ -86,7 +86,7 @@ const { formatTerms, leaseMarket, leaseMismatch, offerKey, parseTerms } = await 
 const { isHTTPS } = await import(join(HERE, "../client/records.mjs"));
 const { recordsBody, submit, keyFileJSON } = await import(join(HERE, "../client/tx.mjs"));
 const { ordered, sellerChains, fundingMessage, fundingStep, burn, burnChain, parseAmount, rpcPort, nodeSecret, authedFetch,
-  nodeVersion, chainSync, ensureKey, operatorRPC, sellerFiles, startsReopened, offerSent, parseSize, offerTerms, unservedParents, DEFAULT_STORAGE_RATE, DEFAULT_STORAGE_BUDGET, PROMISE_PERCENT } = await import(join(HERE, "hearth.mjs"));
+  nodeVersion, chainSync, ensureKey, operatorRPC, sellerFiles, startsReopened, offerSent, signedPending, sponsorBooks, sweepReserve, parseSize, offerTerms, unservedParents, DEFAULT_STORAGE_RATE, DEFAULT_STORAGE_BUDGET, PROMISE_PERCENT } = await import(join(HERE, "hearth.mjs"));
 const { paidChains, promiseLines, report, REMOTE_STORAGE } = await import(join(HERE, "status.mjs"));
 const { launchPins, launchPinsFile } = await import(join(HERE, "launch.mjs"));
 const { genesisFiles, hostState, leasePass } = await import(join(HERE, "leases.mjs"));
@@ -246,11 +246,11 @@ function sponsored() {
 
 // ---- one pass ----
 
-let checked = false, marketRuns = false, syncLine, sponsor, mine, funded = false, fundLine, state, measuredAt = 0;
+let checked = false, marketRuns = false, syncLine, sponsor, mine, moving = false, fundLine, state, measuredAt = 0;
 /** What its launches pinned on this market, beside its key: all it ever unpins. */
 const pinned = launchPins(launchPinsFile(dirname(resolve(args.key)), marketPath), (line) => log(line));
 
-/** The sponsor beside the node, started once the seller's key is funded (`fund`). */
+/** The sponsor beside the node, stopped while `fund` moves coin from its key. */
 function startSponsor() {
   if (!root || sponsor || args.once) return;
   mkdirSync(sponsorDir, { recursive: true });
@@ -261,31 +261,42 @@ function startSponsor() {
 }
 
 /**
- * Whether the seller's key holds the fees of its offer and its close (true
- * from then on in this process). With `first` (its offer is not on the
- * market yet) and beside the node, before lattice-sponsor runs, it moves
- * them from the sponsor key's block rewards: the same transaction each pass
- * until it lands. Otherwise, with `first`, it says what it waits for.
+ * Whether the seller's key holds the fees of its next two writes. When it
+ * does not, beside the node, it moves them from the sponsor key's block
+ * rewards: the same transaction each pass until it lands. lattice-sponsor
+ * signs with that key too, so its own is stopped first, and started again
+ * once the move has landed; nothing moves while a transaction it signed may
+ * still land.
  */
-async function fund(first) {
-  if (funded) return true;
+async function fund() {
   const n = node();
   const [seller, sponsorAccount, info] = await Promise.all([n.account(marketPath, self), n.account(marketPath, sponsorAddress), n.api("/api/chain/info", marketPath)]);
-  const fee = BigInt(args.fee ?? info.minRelayFee ?? 1);
-  const canMove = first && !!root && !sponsor;
-  // A lattice-sponsor already on the port (started by hand, or another
-  // seller's) may sign with the sponsor's key: two signers would race.
-  const otherSponsor = canMove && await sponsorAnswers(args["sponsor-port"]) ? args["sponsor-port"] : undefined;
-  const step = fundingStep({ fee, seller: seller.balance, sponsor: sponsorAccount.balance, canMove, otherSponsor,
+  const fee = BigInt(args.fee ?? info.minRelayFee ?? 1), canMove = !!root;
+  // A lattice-sponsor on the port that this seller does not run (started by
+  // hand, or another seller's) may sign with the sponsor's key.
+  const otherSponsor = canMove && !sponsor && seller.balance < 2n * fee && await sponsorAnswers(args["sponsor-port"]) ? args["sponsor-port"] : undefined;
+  const { holds, funds } = canMove ? sponsorBooks(sponsorDir) : {};
+  const spare = sponsorAccount.balance - sweepReserve({ chain: marketPath, self: sponsorAddress, float: 0n, holds, funds });
+  const step = fundingStep({ fee, seller: seller.balance, sponsor: spare > 0n ? spare : 0n, canMove, otherSponsor,
     chain: marketPath, address: self, interval: args.interval });
-  if (step.ready) { funded = true; fundLine = undefined; return true; }
-  if (!first) return false;
+  moving = false;
+  if (step.ready) { fundLine = undefined; return true; }
   if (step.wait) { if (step.wait !== fundLine) log((fundLine = step.wait)); return false; }
+  const pending = () => signedPending({ chain: marketPath, self: sponsorAddress, nonce: sponsorAccount.nonce, holds: sponsorBooks(sponsorDir).holds });
+  if (pending()) return false;
+  if (sponsor) {
+    log("the seller's key is short of fees: the sponsor stops while block rewards move to it");
+    await sponsor.stop();
+    sponsor = undefined;
+    // It may have signed one more as it stopped: it starts again, and a later pass moves the coin.
+    if (pending()) return false;
+  }
+  moving = true;
   const body = sdk.buildTransfer({ from: sponsorAddress, to: self, amount: step.move, fee, nonce: sponsorAccount.nonce, chainPath: marketPath.split("/") });
   const sponsorPrivate = sdk.hexToBytes(JSON.parse(readFileSync(sponsorKey, "utf8")).privateKey);
   try {
     const tx = await submit(sdk, rpcURL(), body, sponsorPrivate, authed);
-    const line = `moving ${step.move} market coin of the sponsor key's block rewards to the seller's key for its offer and its close (the sponsor starts once it has landed)`;
+    const line = `moving ${step.move} market coin of the sponsor key's block rewards to the seller's key for its fees (the sponsor starts once it has landed)`;
     if (line !== fundLine) log((fundLine = line), tx);
   } catch (e) { log("moving the sponsor's block rewards to the seller's key: not taken yet (will retry)", e.message); }
   return false;
@@ -326,21 +337,16 @@ async function pass() {
     was.done.catch((e) => { log(`miner stopped (starting it again next pass): ${e.message}`); if (mine === was) mine = undefined; });
   }
   const closing = existsSync(files.closing);
-  // A closing seller only serves what is paid: it needs no coin to write.
-  let ready = closing || await fund(false);
-  if (ready) startSponsor();
+  // Short of coin, it still serves what is paid; its first offer waits.
+  const funded = await fund();
   const n = node();
   const m = await leaseMarket(sdk, n, marketPath, { host: self }).catch((e) => {
     throw e.status === 404 ? Object.assign(new Error(`waiting for the node to host ${marketPath}`), { waiting: true }) : e;
   });
   const open = m.offers.has(self);
   if (open) offerOut.clear();
-  if (!ready) {
-    // Its first write waits for its fee (`fund`); once its offer is out,
-    // lattice-sponsor serves it, and a write short of coin says so.
-    ready = open || await fund(true);
-    if (ready) startSponsor();
-  }
+  const ready = closing || open || funded;
+  if (ready && !moving) startSponsor();
   const running = async (path) => { try { return (await n.api("/api/block/0", path)).hash; } catch (e) { if (e.status === 404) return undefined; throw e; } };
   if (!state) {
     // What an earlier run hosted for leases: kept until this one sees they are gone for good.

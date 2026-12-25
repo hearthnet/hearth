@@ -50,19 +50,20 @@ test("--storage-budget is bytes, or K, M, G or T (binary)", () => {
   for (const bad of ["0", "-1M", "1.5G", "1P", "lots", "", undefined]) assert.throws(() => parseSize(bad, "--storage-budget"), /--storage-budget is a size/, String(bad));
 });
 
-test("the seller's offer and its close are funded from the sponsor key's block rewards, before lattice-sponsor signs with it", () => {
+test("the seller's offer and its close are funded from the sponsor key's block rewards, while no lattice-sponsor signs with it", () => {
   const at = { fee: 1n, chain: "Nexus/testnet/hearth", address: HOST, interval: "30" };
   assert.deepEqual(fundingStep({ ...at, seller: 2n, sponsor: 0n, canMove: true }), { ready: true });
-  assert.deepEqual(fundingStep({ ...at, seller: 0n, sponsor: 5000n, canMove: true }), { move: 2n }, "the offer and its close");
+  assert.deepEqual(fundingStep({ ...at, seller: 0n, sponsor: 5000n, canMove: true }), { move: 100n }, "a hundred fees, so moves are rare");
+  assert.deepEqual(fundingStep({ ...at, seller: 0n, sponsor: 100n, canMove: true }), { move: 2n }, "too little for that: the offer and its close");
   assert.deepEqual(fundingStep({ ...at, seller: 1n, sponsor: 2n, canMove: true }), { move: 1n });
   const waiting = fundingStep({ ...at, seller: 0n, sponsor: 2n, canMove: true }).wait;
-  assert.match(waiting, /waiting for block rewards\. This seller's blocks pay the sponsor's key \(it holds 2\), and the seller moves 2 from it once it holds 3\./);
+  assert.match(waiting, /waiting for block rewards\. This seller's blocks pay the sponsor's key \(it has 2 to spare\), and the seller moves 2 from it once it has 3\./);
   assert.match(waiting, new RegExp(`Not to wait, send 2 coin on Nexus/testnet/hearth to ${HOST}, or earn it with this machine: hearth earn`));
   assert.match(fundingStep({ ...at, seller: 0n, sponsor: 5000n, canMove: true, otherSponsor: "8650" }).wait,
     /^a sponsor already answers on port 8650 and may sign with the sponsor's key, so the seller moves nothing from it: stop that sponsor, or send 2 coin/,
     "a sponsor on the port may sign with the same key: nothing moved");
   const remote = fundingStep({ ...at, seller: 0n, sponsor: 5000n, canMove: false }).wait;
-  assert.match(remote, /^Send at least 2 coin .* hearth sweep moves them here while no sponsor signs with it\.$/, "a sponsor signs with the key already, or --node: never moved here");
+  assert.match(remote, /^Send at least 2 coin .* hearth sweep, beside the node, moves them here while no sponsor signs with it\.$/, "--node: never moved here");
 });
 
 test("a pass reports both balances, what its offer takes, what it is paid to host, and storage against the budget", () => {
