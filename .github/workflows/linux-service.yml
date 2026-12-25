@@ -17,3 +17,19 @@ jobs:
         with: { node-version: 22 }
       - run: npm test
       - run: bash test/service-linux.sh
+  # Sells a lease on a private market, is killed and goes on, drops it at its end, stops.
+  seller:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: The pinned node (with its miner) and sponsor
+        run: |
+          node --input-type=module -e 'const { installTools } = await import(process.argv[1]); await installTools({ home: process.env.HOME });' "$PWD/host/runtime.mjs"
+          v=$(basename "$(dirname "$(ls $HOME/.hearth/bin/lattice-node-*/lattice)")" | sed 's/lattice-node-//')
+          curl -sfL "https://github.com/0xLattice/lattice-node/releases/download/$v/lattice-node-$v-linux-amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          echo "LATTICE=$RUNNER_TEMP/lattice-node-$v-linux-amd64/bin/lattice" >> "$GITHUB_ENV"
+          echo "SPONSOR=$(ls $HOME/.hearth/bin/lattice-sponsor-*/lattice-sponsor)" >> "$GITHUB_ENV"
+      - run: node test/e2e-seller.mjs

@@ -62,12 +62,14 @@ sudo systemctl restart "user@$(id -u).service"; sleep 3
 ok "both start by themselves, at a new address" 'until_ 240 "serving $third"'
 ok "nothing restarts for 45 s" 'steady 45'
 
-say "hearth stop --now, for another node and then this one"
-"$lattice" init --root /tmp/other > /dev/null
-hearth status > /tmp/status.log 2>&1; echo "status exits $?"; head -5 /tmp/status.log
-timeout 20 hearth stop --now > /tmp/stop.log 2>&1; cat /tmp/stop.log
-ok "the seller's service is stopped" '[ "$(show hearth.service ActiveState)" != active ]'
-ok "nothing of the seller is left" '! pgrep -x cloudflared && ! pgrep -f sell-hosting.mjs'
+# `hearth stop` first reads the market, which this node never has (e2e-seller.mjs runs it whole): here, the service it stops.
+say "the service hearth stop --now stops"
+stops() { node --input-type=module -e 'const { installedSeller } = await import(process.argv[1]); console.log(installedSeller({ platform: "linux", home: process.env.HOME, root: process.argv[2] })?.stop.join(" ") ?? "none")' "$here/host/hearth.mjs" "$1"; }
+ok "none for another node" '[ "$(stops /srv/other)" = none ]'
+how=$(stops "$root"); echo "+ $how"; $how
+ok "this node's seller is stopped, and stays so" '[ "$(show hearth.service ActiveState)" = inactive ] && ! sc -q is-enabled hearth.service'
+ok "nothing of it is left" '! pgrep -x "cloudflared|lattice-sponsor" && ! pgrep -f "[s]ell-hosting.mjs"'
+ok "its node runs on" '[ "$(show hearth-node.service ActiveState)" = active ]'
 
 say "a host installed by 4.0.0, upgraded"
 fresh; npm i -g --silent @hearthnet/hearth@4.0.0; hash -r; hearth sell --install > /tmp/old.log; load /tmp/old.log
