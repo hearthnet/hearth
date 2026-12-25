@@ -18,7 +18,8 @@ import { moduleCID, isAddress, burnAddress, pathFromNexus } from "../client/reco
 import { volumeLoader } from "../client/state.mjs";
 import { snippet } from "./snippet.mjs";
 import { uniqueNodes, nodesNow, disagreeMessage } from "./anchor.mjs";
-import { MOST_READ, launchAttempt, launchCheck, offersFor, renewalStanding, standing } from "./launch.mjs";
+import { answeringHosts } from "./answering.mjs";
+import { MOST_READ, launchAttempt, launchCheck, offersFor, pick, renewalStanding, standing } from "./launch.mjs";
 import { DISMISSED, confirmSale, runPurchase as purchase } from "./purchase.mjs";
 import { STATES, recordOf } from "./record.mjs";
 import { patientFetch } from "./patient.mjs";
@@ -194,6 +195,12 @@ async function loadMarket(force = false) {
 /** The chains `host` is paid to run now. */
 const hostedBy = (m, host) => m.leases.filter((l) => l.host === host && l.live);
 
+/** The hosts that answer now (app/answering.mjs), asked again once a minute. */
+const answeringOnce = once({ ttl: 60_000 });
+const answeringNow = (m) => answeringOnce("hosts", () => answeringHosts(sdk, { entry: cfg.entry, market: cfg.market, genesis: marketGenesis, height: m.height }));
+const NOT_HEARD = "Not answering now";
+const NOT_HEARD_HINT = "No machine answered for this host when this page asked the network. It may be gone, or run an older Hearth.";
+
 // ---- promised, and got ----
 /** Checks' answers, kept for five minutes (app/once.mjs). */
 const checkOnce = once();
@@ -357,7 +364,7 @@ async function viewLaunch(view, _, current) {
   </section>
   <section class="stack">
     <h2>2. Hosts</h2>
-    <p class="muted small">Two hosts are picked for you when two are open: if one stops, the other keeps your app online. Each is paid separately, and promises your chain a hash rate, whoever mines it. The record says how the chains it runs now are doing against that. <a href="#/hosts">Compare hosts</a></p>
+    <p class="muted small">Two hosts are picked for you when two are open and answering, of like speed where there are: if one stops, the other keeps your app online. Each is paid separately, and promises your chain a hash rate, whoever mines it. The record says how the chains it runs now are doing against that. <a href="#/hosts">Compare hosts</a></p>
     <div id="offers"></div>
   </section>
   <section class="stack">
@@ -396,6 +403,8 @@ async function viewLaunch(view, _, current) {
   // Hosts whose chains get less than promised, as their records are read: never picked for the buyer.
   const doubted = new Set();
   let repicked = 0;
+  // The hosts that answer now: undefined until the network has been asked, and nobody is picked for the buyer before.
+  let answering;
   const records = new Map();   // read once a visit, not at every key pressed
   const recordOnce = (host) => { if (!records.has(host)) records.set(host, recordFor(m, host)); return records.get(host); };
 
@@ -416,12 +425,13 @@ async function viewLaunch(view, _, current) {
     const before = chosen.length;
     chosen = chosen.filter((h) => shown.some((x) => x.host === h));
     if (before && !chosen.length) autoPick = true;   // what they picked is gone: pick again
-    if (!chosen.length && autoPick) chosen = shown.filter((x) => !doubted.has(x.host)).slice(0, 2).map((x) => x.host);
+    if (!chosen.length && autoPick) chosen = pick(shown.filter((x) => answering?.has(x.host) && !doubted.has(x.host))).map((x) => x.host);
+    const silent = (host) => answering !== undefined && !answering.has(host);
     $("#offers").innerHTML = priced.error ? `<div class="notice bad">${esc(priced.error)}</div>`
       : !priced.spec ? `<p class="muted">Pricing your chain…</p>`
       : shown.length === 0 ? `<div class="empty">No host sells under ${esc(now.parent)} for a chain this size right now. Check back, or see <a href="#/hosts">Hosts</a>.</div>`
       : `<div class="table-scroll"><table><thead><tr><th></th><th>Host</th><th class="num">Price</th><th>Promises</th><th>Record</th></tr></thead><tbody>${shown.map((x) => `<tr data-host="${esc(x.host)}"><td><input type="checkbox" name="offer" value="${esc(x.host)}" ${chosen.includes(x.host) ? "checked" : ""} aria-label="Choose ${esc(hostName(x.host))}"></td>
-            <td class="mono">${esc(hostName(x.host))}</td>
+            <td class="mono">${esc(hostName(x.host))}${silent(x.host) ? `<br><span class="pill warn" data-silent title="${NOT_HEARD_HINT}">${NOT_HEARD}</span>` : ""}</td>
             <td class="num"><b>${fmt(x.price)}</b> <span class="muted small">per ${duration(x.offer.period)}</span></td>
             <td class="small">${formatRate(x.offer.hashrate)}</td>
             <td class="small" data-record><span class="muted">Checking its chains…</span></td></tr>`).join("")}</tbody></table></div>`;
@@ -476,6 +486,9 @@ async function viewLaunch(view, _, current) {
       }
     }
     else note.innerHTML = offers.length ? `<p class="small muted">There are no refunds: <a href="#/hosts">check a host's record</a> first. If a host changes its terms before your payment lands, the market refuses it and nothing is paid.</p>` : "";
+    const quiet = offers.filter((x) => silent(x.host));
+    if (quiet.length) note.insertAdjacentHTML("afterbegin", `<div class="notice">${quiet.map((x) => esc(hostName(x.host))).join(" and ")} ${quiet.length > 1 ? "are" : "is"} not answering now. If a host is gone, your app does not run there, and there are no refunds.</div>`);
+    else if (!offers.length && autoPick && shown.length) note.innerHTML = answering === undefined ? `<p class="small muted">Asking which hosts are answering…</p>` : `<div class="notice">No host could be picked for you: none is both answering now and keeping its promises. Try again in a few minutes, or choose one yourself.</div>`;
     if (lastError) note.insertAdjacentHTML("afterbegin", `<div class="notice bad">${esc(lastError)}</div>`);
     button.textContent = lacking && !button.disabled ? "Buy coin and launch" : "Launch";
     return out;
@@ -505,6 +518,7 @@ async function viewLaunch(view, _, current) {
   if (me) loadBalances().then(() => current() && refresh());
   refresh();
   reprice();
+  answeringNow(m).catch(() => new Set()).then((heard) => { answering = heard; if (current() && !launchInFlight) { if (autoPick) repicked = Date.now(); refresh(); } });
   // Coin that lands while this page is open (the 20 s balance check) updates what Launch can do.
   refreshYou = () => { if (current()) refresh(); };
 
@@ -885,7 +899,7 @@ async function viewHosts(view, _, current) {
   <section class="stack">${hosts.length === 0 ? `<div class="empty">No host has made an offer yet.</div>` : hosts.map((h) => {
     const t = m.terms.get(h), leases = hostedBy(m, h), fits = priced.some((x) => x.host === h);
     return `<div class="card stack" data-host="${esc(h)}">
-      <div class="row"><h3 class="mono">${esc(hostName(h))}</h3>${!t ? `<span class="pill">Not selling now</span>` : t.sells !== "new" ? `<span class="pill">Renewals only</span>` : fits ? `<span class="pill ok">Takes your chain</span>` : `<span class="pill">Not for your chain</span>`}</div>
+      <div class="row"><h3 class="mono">${esc(hostName(h))}</h3>${!t ? `<span class="pill">Not selling now</span>` : t.sells !== "new" ? `<span class="pill">Renewals only</span>` : fits ? `<span class="pill ok">Takes your chain</span>` : `<span class="pill">Not for your chain</span>`}<span data-answers></span></div>
       <p class="mono muted small">${esc(h)}</p>
       <div class="grid">
         ${t ? `<div><p class="muted small">Price</p><p class="stat">${fmt(t.price)}</p><p class="small muted">${coinName} per ${duration(t.period)}</p></div>
@@ -917,6 +931,10 @@ async function viewHosts(view, _, current) {
     $("[data-state]", el).innerHTML = statePill(c.state);
   };
   for (const b of view.querySelectorAll("[data-check]")) b.onclick = () => show(m.leases.find((l) => l.key === b.dataset.check));
+  answeringNow(m).then((heard) => {
+    if (!current()) return;
+    for (const h of hosts) if (m.terms.has(h) && !heard.has(h)) $("[data-answers]", view.querySelector(`[data-host="${h}"]`)).innerHTML = `<span class="pill warn" title="${NOT_HEARD_HINT}">${NOT_HEARD}</span>`;
+  }).catch(() => {});
   // Each host's burns, chain by chain along the market's path, never summed.
   const chains = pathFromNexus(cfg.market);
   for (const h of hosts) {

@@ -1,6 +1,6 @@
 // The web page end to end, in a browser, over a real node: two hosts, one
 // that keeps its promise and a cheaper one that promises far more than its
-// chains get; a buyer with only the parent's coin buys what it needs,
+// chains get, beside the cheapest offer of all, whose host is gone; a buyer with only the parent's coin buys what it needs,
 // launches at the host the page picks, sees what its chain gets, and renews.
 //
 //   LATTICE=<dir>/lattice PLAYWRIGHT=<dir>/node_modules/playwright/index.mjs [SHOTS=<dir>] [KEEP=1] node test/e2e-app.mjs
@@ -31,7 +31,7 @@ const { buildChildGenesis } = await loadGenesis(readFileSync(join(ROOT, "vendor/
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms)), t0 = Date.now();
 const say = (...a) => console.log(`[${((Date.now() - t0) / 1000).toFixed(0)}s]`, ...a);
 const account = () => { const privateKey = sdk.generatePrivateKey(); return { privateKey, address: sdk.accountFromPrivateKey(privateKey).address }; };
-const [miner, faucet, bank, honest, boaster, buyer] = Array.from({ length: 6 }, account);
+const [miner, faucet, bank, honest, boaster, gone, buyer] = Array.from({ length: 7 }, account);
 async function until(label, condition, seconds = 300) {
   let last;
   for (const end = Date.now() + seconds * 1000; ;) {
@@ -67,7 +67,7 @@ try {
   writeFileSync(join(root, "miner.json"), JSON.stringify({ worker: "cpu", workers: 1, batchSize: 100000, recipients: { Nexus: miner.address, [PARENT]: faucet.address, [MARKET]: miner.address } }));
   children.push(spawn(LATTICE, ["mine", "run", "--root", root], { stdio: ["ignore", log, log] }));
   await until("coin", async () => (await r.account(MARKET, bank.address)).balance > 0n && (await r.account(PARENT, faucet.address)).balance > 6000n);
-  for (const host of [honest, boaster]) {
+  for (const host of [honest, boaster, gone]) {
     await send(bank, MARKET, (nonce) => buildTransferBody({ from: bank.address, to: host.address, amount: 1000n, nonce, chainPath: MARKET.split("/"), fee: 1n }));
     await until("a host's coin", async () => (await r.account(MARKET, host.address)).balance > 0n);
   }
@@ -80,7 +80,8 @@ try {
   const terms = (price, hashrate) => formatTerms({ price, period: 300n, throughput: 200000n, storage: 1000000n, hashrate, sells: "new", under: [PARENT] });
   await write(honest, { actions: [{ key: offerKey(honest.address), newValue: terms(100n, 1000n) }] });
   await write(boaster, { actions: [{ key: offerKey(boaster.address), newValue: terms(50n, 10n ** 13n) }] });
-  await until("both offers", async () => (await market()).offers.size === 2);
+  await write(gone, { actions: [{ key: offerKey(gone.address), newValue: terms(10n, 1000n) }] });
+  await until("the offers", async () => (await market()).offers.size === 3);
   const want = new Map(); let shown;
   const list = async () => {
     const all = ordered([MARKET, PARENT, ...[...want.values()].flat()]); if (shown === all.join()) return;
@@ -120,10 +121,21 @@ try {
   const shot = async (name) => { if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true }); };
   const text = (sel) => page.locator(sel).innerText();
   await page.addInitScript((hex) => { if (!localStorage.getItem("lodger:key")) localStorage.setItem("lodger:key", JSON.stringify(hex)); }, sdk.bytesToHex(buyer.privateKey));
+  // The network lists each host's node at a public https address, and the one that is gone: here, all answered for.
+  const publicAt = new Map([["honest", honest], ["boaster", boaster], ["gone", gone]].map(([name, who]) => [`https://${name}.example.org`, who]));
+  await page.route((url) => url.pathname === "/api/chain/endpoints" && url.searchParams.get("chainPath") === MARKET, (route) => route.fulfill({ json: { chainPath: MARKET.split("/"), endpoints: [...publicAt.keys()], submitEndpoints: [] }, headers: { "Access-Control-Allow-Origin": "*" } }));
+  await page.route("https://*.example.org/**", async (route) => {
+    const url = new URL(route.request().url()), host = publicAt.get(url.origin), headers = { "Access-Control-Allow-Origin": "*" };
+    if (host === gone) return route.abort();
+    if (url.pathname === "/hearth/host") return route.fulfill({ json: { market: MARKET, host: host.address }, headers });
+    const answer = await fetch(`${node}${url.pathname}${url.search}`); return route.fulfill({ status: answer.status, body: Buffer.from(await answer.arrayBuffer()), headers: { ...headers, "Content-Type": answer.headers.get("content-type") ?? "" } });
+  });
   await page.goto(`${at}#/hosts`);
   const card = (h) => `[data-host="${h.address}"]`;
   await until("both records", async () => /1 of 1 chain has/.test(await text(`${card(honest)} [data-record]`)) && /0 of 1 chain has/.test(await text(`${card(boaster)} [data-record]`)), 90);
   assert.match(await text(`${card(honest)} [data-state]`), /Promise kept/); assert.match(await text(`${card(boaster)} [data-state]`), /Below its promise/);
+  await until("the host that is gone to be marked", async () => /Not answering now/.test(await text(card(gone))), 30);
+  for (const h of [honest, boaster]) assert.doesNotMatch(await text(card(h)), /Not answering now/);
   await page.locator("summary", { hasText: "How to read" }).click(); await shot("hosts");
   say("Hosts: the honest host kept its promise; the cheaper one's chain gets less");
 
@@ -131,6 +143,9 @@ try {
   await page.fill("#name", "shop"); await page.locator("summary", { hasText: "Advanced" }).click(); await page.selectOption("#preset", "busy"); await page.fill("#periods", "2");
   const picked = () => page.locator("input[name=offer]:checked").evaluateAll((all) => all.map((x) => x.value));
   await until("the page to pick only the honest host", async () => (await picked()).join() === honest.address, 60);
+  assert.equal(await page.locator("[data-silent]").count(), 1, "only the host that is gone is marked");
+  await page.check(`input[name=offer][value="${gone.address}"]`); assert.match(await text("#launchNote"), /is not answering now/); await shot("launch-gone");
+  await page.uncheck(`input[name=offer][value="${gone.address}"]`); assert.equal((await picked()).join(), honest.address);
   await until("the price", async () => /2,001 testnet coin/.test(await text("#launchNote")), 60); await shot("launch");
   await sleep(1600); await page.click("#launch");
   await page.waitForURL(/#\/order\//, { timeout: 300_000 });

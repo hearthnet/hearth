@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as sdk from "../vendor/lattice-sdk.js";
 import { context, validate } from "../policy/test/host.mjs";
-import { LANDING, launchAttempt, launchBody, launchCheck, offersFor, renewalStanding, standing } from "../app/launch.mjs";
+import { LANDING, launchAttempt, launchBody, launchCheck, offersFor, pick, renewalStanding, standing } from "../app/launch.mjs";
 import { formatLease, formatTerms, leaseKey, parseLease, parseTerms } from "../client/leases.mjs";
 import { mint } from "./minted.mjs";
 
@@ -46,6 +46,15 @@ test("the buyer is shown only hosts that would take its chain, cheapest a market
   const spec = { maxBlockSize: 20000, targetBlockTime: 30000, maxStateGrowth: 10000 };  // 666.67 bytes a second
   assert.deepEqual(offersFor({ terms: all, parent: "Nexus/testnet", spec }).map((x) => x.host), ["fits", HOST_A, HOST_B]);
   assert.equal(offersFor({ terms: all, parent: "Nexus", spec })[0].price, 1n);
+});
+
+test("the two picked for a buyer keep pace with each other: one is no use when a far faster one stops", () => {
+  const at = (host, perBlock, hashrate) => ({ host, perBlock, offer: { hashrate } }), names = (...offers) => pick(offers).map((x) => x.host);
+  const cpu = at("cpu", 1, 1_700_000n), slow = at("slow", 3, 500_000n), gpu = at("gpu", 2, 1_500_000_000n), gpu2 = at("gpu2", 2, 1_300_000_000n);
+  assert.deepEqual(names(cpu, gpu, gpu2), ["gpu", "gpu2"], "though another is cheaper");
+  assert.deepEqual(names(cpu, gpu, gpu2, slow), ["cpu", "slow"], "the cheapest pair, 4 and 4: the first found");
+  assert.deepEqual(names(cpu, gpu), ["cpu", "gpu"], "none alike: two are still better than one");
+  assert.deepEqual(names(gpu), ["gpu"]); assert.deepEqual(names(), []);
 });
 
 test("a launch pays only the terms the buyer saw, for a path nobody leases", () => {

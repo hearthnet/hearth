@@ -109,7 +109,11 @@ try {
   const mined = await until("market blocks paid to the sponsor", async () => (await r.recentBlocks(MARKET, { max: 10 })).filter((b) => b.rewardRecipient === sponsorKey.address).length >= 3 && true, 120);
   assert.ok(mined);
 
-  const status = await hearth("status", "--root", root, "--market", MARKET, "--lattice", LATTICE, "--sponsor-port", String(ports.sponsor));
+  // A block found as it asks leaves the node one behind, and status then says to run it again.
+  const status = await until("a status with the market synced", async () => {
+    const s = await hearth("status", "--root", root, "--market", MARKET, "--lattice", LATTICE, "--sponsor-port", String(ports.sponsor));
+    return !/market not synced/.test(s.out) && s;
+  }, 60);
   say("hearth status:\n" + status.out);
   assert.equal(status.code, 0, status.out);
   assert.match(status.out, new RegExp(`the seller's key ${host.address} holds \\d+; the sponsor's key ${sponsorKey.address} holds \\d+ \\(its block rewards\\)`));
@@ -197,6 +201,9 @@ try {
   assert.match(now.out, /no offer of this key is on sale/);
   assert.match(now.out, /nobody had paid time left/);
   say("PASS");
+} catch (error) {
+  say(`failed at market height ${await height(MARKET).catch((e) => e.message)}, the seller's exit ${seller?.exitCode}; its log ends:\n${sellerLog().split("\n").slice(-80).join("\n")}`);
+  throw error;
 } finally {
   keeper?.stop();
   seller?.kill();
