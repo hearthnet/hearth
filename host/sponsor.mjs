@@ -76,9 +76,10 @@ export async function unpin({ port, cid, cookie, fetchImpl = (...a) => fetch(...
 /**
  * Runs `bin` with `args` and starts it again whenever it exits, after a
  * backoff that doubles from 1 s to a minute (back to 1 s after a run of a
- * minute or more). `stop()` ends it for good, and resolves once it has exited.
+ * minute or more). `stop()` ends it for good, and resolves once it
+ * has exited: killed when it has not within `grace` ms of being asked.
  */
-export function supervise({ bin, args, log = console.log, spawnImpl = spawn, first = 1000, most = 60_000 }) {
+export function supervise({ bin, args, log = console.log, spawnImpl = spawn, first = 1000, most = 60_000, grace = 10_000 }) {
   let child, stopped = false, backoff = first, timer;
   const start = () => {
     const began = Date.now();
@@ -97,7 +98,8 @@ export function supervise({ bin, args, log = console.log, spawnImpl = spawn, fir
     stopped = true;
     clearTimeout(timer);
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return gone();
-    child.once("exit", () => gone());
+    const kill = setTimeout(() => { log(`sponsor still running ${grace / 1000} s after it was asked to stop: killing it`); child.kill("SIGKILL"); }, grace);
+    child.once("exit", () => { clearTimeout(kill); gone(); });
     child.kill("SIGTERM");
   }) };
 }

@@ -10,6 +10,7 @@ import { HEARTH_MARKET } from "../client/market.mjs";
 import { LEASE_POLICY, leaseMismatch } from "../client/leases.mjs";
 import { DEFAULT_MARKET, unservedParents, markClosing, markReopen, nodeVersion, sellerChains, sellerFiles, sponsorBooks, startsReopened, sweep, sweepReserve, syncProgress } from "../host/hearth.mjs";
 import { miner } from "../host/pace.mjs";
+import { supervise } from "../host/sponsor.mjs";
 import { launch } from "../host/launch.mjs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -293,4 +294,17 @@ test("a chain with next to no difficulty does not take the machine from the othe
   const alone = await rate(false), beside = await rate(true);
   assert.ok(beside.blocks > 2, "it still gets its blocks");
   assert.ok(beside.rate > alone.rate * 0.6, `${Math.round(beside.rate)} against ${Math.round(alone.rate)} hashes a ms`);
+});
+
+test("a sponsor asked to stop has exited once stop resolves, killed when it does not heed", async () => {
+  const run = async (script) => {
+    const lines = [], file = join(mkdtempSync(join(tmpdir(), "hearth-stop-")), "pid");
+    const s = supervise({ bin: process.execPath, args: ["-e", `${script}; require("fs").writeFileSync(${JSON.stringify(file)}, String(process.pid)); setInterval(() => {}, 1000)`], log: (l) => lines.push(l), grace: 300 });
+    while (!existsSync(file) || !readFileSync(file, "utf8")) await new Promise((r) => setTimeout(r, 20));
+    await s.stop();
+    assert.throws(() => process.kill(Number(readFileSync(file, "utf8")), 0), /ESRCH/, "gone");
+    return lines;
+  };
+  assert.deepEqual(await run(""), [], "it heeds");
+  assert.match((await run('process.on("SIGTERM", () => {})')).join(), /still running 0\.3 s after it was asked to stop: killing it/);
 });
